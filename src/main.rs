@@ -3,7 +3,13 @@ use std::{env, ffi::OsStr, process::ExitCode};
 #[cfg(target_os = "linux")]
 mod devices;
 
-const USAGE: &str = "Usage: voxd [--help | --version | devices]";
+const USAGE: &str = "Usage: voxd [--help | --version | devices | config]
+       voxd config [--device <id>] [--sample-rate <hz>] [--channels <count>]
+                   [--sample-format <format>]
+
+Use device IDs from `voxd devices`.
+Sample formats: i8, i16, i24, i32, i64, u8, u16, u24, u32, u64, f32, f64,
+                dsdu8, dsdu16, dsdu32.";
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
@@ -12,6 +18,14 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     };
+
+    if option == "config" {
+        #[cfg(target_os = "linux")]
+        let result = devices::show_config(args);
+        #[cfg(not(target_os = "linux"))]
+        let result = Err("capture configuration requires Linux with ALSA".into());
+        return report_result(result);
+    }
 
     if option != "--help" && option != "--version" && option != "devices" {
         return unexpected_argument(option);
@@ -22,7 +36,11 @@ fn main() -> ExitCode {
     }
 
     if option == "devices" {
-        return list_devices();
+        #[cfg(target_os = "linux")]
+        let result = devices::list();
+        #[cfg(not(target_os = "linux"))]
+        let result = Err("device discovery requires Linux with ALSA".into());
+        return report_result(result);
     } else if option == "--version" {
         println!("voxd {}", env!("CARGO_PKG_VERSION"));
     } else {
@@ -31,12 +49,7 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn list_devices() -> ExitCode {
-    #[cfg(target_os = "linux")]
-    let result = devices::list();
-    #[cfg(not(target_os = "linux"))]
-    let result: Result<(), String> = Err("device discovery requires Linux with ALSA".into());
-
+fn report_result(result: Result<(), String>) -> ExitCode {
     if let Err(error) = result {
         eprintln!("voxd: {error}");
         return ExitCode::FAILURE;

@@ -1,4 +1,9 @@
-use std::io::{self, Write};
+use std::{
+    fmt,
+    io::{self, Write},
+};
+
+use super::config::CaptureConfig;
 
 const UNAVAILABLE: &str = "unavailable";
 
@@ -7,14 +12,9 @@ pub(super) struct Identity {
     pub(super) id: Option<String>,
 }
 
-pub(super) struct InputConfig {
-    pub(super) channels: u16,
-    pub(super) sample_rate: u32,
-}
-
 pub(super) struct InputDevice {
     pub(super) identity: Identity,
-    pub(super) default_config: Option<InputConfig>,
+    pub(super) default_config: Option<CaptureConfig>,
 }
 
 pub(super) fn write_report(
@@ -39,8 +39,7 @@ pub(super) fn write_report(
     }
 
     for (index, input) in inputs.iter().enumerate() {
-        write!(output, "- ")?;
-        write_identity(&mut output, &input.identity)?;
+        write!(output, "- {}", input.identity)?;
         if Some(index) == default_index {
             write!(output, " [default]")?;
         }
@@ -58,18 +57,19 @@ pub(super) fn write_report(
     }
 
     if let Some(default) = default.filter(|_| default_index.is_none()) {
-        write!(output, "Default input (no unique device ID match): ")?;
-        write_identity(&mut output, default)?;
-        writeln!(output)?;
+        writeln!(
+            output,
+            "Default input (no unique device ID match): {default}"
+        )?;
     }
     Ok(())
 }
 
-fn write_identity(output: &mut impl Write, identity: &Identity) -> io::Result<()> {
-    let name = identity.name.as_deref().unwrap_or(UNAVAILABLE);
-    match &identity.id {
-        Some(id) => write!(output, "{name} (ID: {id})"),
-        None => write!(output, "{name} (ID: {UNAVAILABLE})"),
+impl fmt::Display for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = self.name.as_deref().unwrap_or(UNAVAILABLE);
+        let id = self.id.as_deref().unwrap_or(UNAVAILABLE);
+        write!(f, "{name} (ID: {id})")
     }
 }
 
@@ -107,9 +107,10 @@ mod tests {
             },
             InputDevice {
                 identity: microphone("hw:Second"),
-                default_config: Some(InputConfig {
+                default_config: Some(CaptureConfig {
                     channels: 2,
                     sample_rate: 48_000,
+                    sample_format: cpal::SampleFormat::I16,
                 }),
             },
         ];

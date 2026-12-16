@@ -12,10 +12,36 @@ fn help_matches_running_without_arguments() {
 
     assert!(help.status.success());
     assert!(default.status.success());
-    assert_eq!(help.stdout, b"Usage: voxd [--help | --version | devices]\n");
+    let usage = String::from_utf8(help.stdout.clone()).expect("help is UTF-8");
+    assert!(usage.starts_with("Usage: voxd [--help | --version | devices | config]\n"));
+    for option in ["--device", "--sample-rate", "--channels", "--sample-format"] {
+        assert!(usage.contains(option));
+    }
     assert_eq!(default.stdout, help.stdout);
     assert!(help.stderr.is_empty());
     assert!(default.stderr.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn config_rejects_invalid_options_before_querying_audio() {
+    for (args, diagnostic) in [
+        (["--device", "USB microphone"], "invalid ALSA device ID"),
+        (["--sample-rate", "0"], "invalid sample rate"),
+        (["--channels", "0"], "invalid channel count"),
+        (["--sample-format", "pcm"], "unknown sample format"),
+        (["--channels", "--device"], "requires a value"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
+            .arg("config")
+            .args(args)
+            .output()
+            .expect("run voxd config with invalid arguments");
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    }
 }
 
 #[test]

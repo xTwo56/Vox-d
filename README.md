@@ -22,6 +22,22 @@ cargo test
 
 `voxd devices` prints the backend and each exposed input device's display name, device ID, default channel count, and default sample rate. Missing fields are shown as `unavailable`. It labels the default input when there is one matching device ID, or reports it separately. With ALSA, the default may appear as a logical `default` device. The command queries metadata only.
 
+## Inspect a capture configuration
+
+```sh
+cargo run -- config
+cargo run -- config --device '<id from voxd devices>'
+cargo run -- config --sample-rate 48000 --channels 2 --sample-format f32
+```
+
+`voxd config` uses the system default input unless you pass a device ID from `voxd devices`. It prefers 16,000 Hz, mono, signed 16-bit PCM (`i16`) and falls back to the selected device's default configuration if the preferred combination is unsupported.
+
+You can combine `--device`, `--sample-rate`, `--channels`, and `--sample-format`. Configuration overrides replace the corresponding fields of the automatic choice. The resulting combination must match a supported input configuration, including its sample-rate range. Run `voxd --help` for accepted format names. Available formats depend on the device.
+
+The output reports the selected input, effective configuration, and whether the automatic choice fell back to the device default. It indicates that downstream conversion is required if the effective sample rate, channel count, or sample format differs from the preferred configuration. The command queries capabilities without creating a capture stream.
+
 ## Fedora device smoke check
 
 Connect a microphone or enable a built-in one, then run `cargo run -- devices`. Check for `Audio backend: ALSA` and the microphone or its ALSA input entry. Check that the default is labeled or reported separately, and that missing metadata is shown as `unavailable`. With no inputs exposed by ALSA, `No input devices found.` is a successful result.
+
+Run `cargo run -- config` to inspect the system default input, then repeat with `--device` and a reported ID to check explicit selection.
