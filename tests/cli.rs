@@ -12,7 +12,7 @@ fn help_matches_running_without_arguments() {
 
     assert!(help.status.success());
     assert!(default.status.success());
-    assert_eq!(help.stdout, b"Usage: voxd [--help | --version]\n");
+    assert_eq!(help.stdout, b"Usage: voxd [--help | --version | devices]\n");
     assert_eq!(default.stdout, help.stdout);
     assert!(help.stderr.is_empty());
     assert!(default.stderr.is_empty());
@@ -43,4 +43,16 @@ fn unknown_argument_fails_and_reports_the_argument() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--unknown"));
+}
+
+#[test]
+fn devices_rejects_extra_arguments_before_querying_audio() {
+    let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
+        .args(["devices", "--unknown"])
+        .output()
+        .expect("run voxd devices --unknown");
+
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument \"--unknown\""));
 }

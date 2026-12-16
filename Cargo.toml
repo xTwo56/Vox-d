@@ -2,5 +2,7 @@
 name = "voxd"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "=0.17.3", default-features = false }
