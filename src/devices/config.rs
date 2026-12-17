@@ -62,7 +62,7 @@ impl Options {
                 }
                 _ => {
                     return Err(format!(
-                        "unexpected config argument {flag:?}. Run `voxd --help` for usage."
+                        "unexpected audio option {flag:?}. Run `voxd --help` for usage."
                     ));
                 }
             };

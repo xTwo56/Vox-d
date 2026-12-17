@@ -41,3 +41,24 @@ The output reports the selected input, effective configuration, and whether the 
 Connect a microphone or enable a built-in one, then run `cargo run -- devices`. Check for `Audio backend: ALSA` and the microphone or its ALSA input entry. Check that the default is labeled or reported separately, and that missing metadata is shown as `unavailable`. With no inputs exposed by ALSA, `No input devices found.` is a successful result.
 
 Run `cargo run -- config` to inspect the system default input, then repeat with `--device` and a reported ID to check explicit selection.
+
+## Verify continuous microphone capture on Fedora
+
+Run `cargo run -- devices` and identify your microphone. Start capture with
+`cargo run -- capture` for the default input, or copy the microphone's device ID
+into the command below. Capture accepts the same configuration overrides as
+`voxd config`.
+
+```sh
+cargo run -- capture --device '<id from voxd devices>' --sample-rate 16000 --channels 1 --sample-format i16
+```
+
+Check the selected input and effective configuration at startup. Within a few
+seconds, elapsed time and cumulative callback, sample, and frame counts should
+advance. One frame contains one sample per channel. For stereo input, the final
+sample count should be twice the frame count. The overflow count reflects input
+overruns reported by CPAL. Press Ctrl+C and check for the final totals and return
+to the shell.
+
+Capture uses the backend's default buffer size and processes borrowed blocks in
+their negotiated PCM format. It retains only counters. DSD capture is unsupported.

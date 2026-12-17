@@ -13,7 +13,7 @@ fn help_matches_running_without_arguments() {
     assert!(help.status.success());
     assert!(default.status.success());
     let usage = String::from_utf8(help.stdout.clone()).expect("help is UTF-8");
-    assert!(usage.starts_with("Usage: voxd [--help | --version | devices | config]\n"));
+    assert!(usage.starts_with("Usage: voxd [--help | --version | devices | config | capture]\n"));
     for option in ["--device", "--sample-rate", "--channels", "--sample-format"] {
         assert!(usage.contains(option));
     }
@@ -42,6 +42,18 @@ fn config_rejects_invalid_options_before_querying_audio() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(diagnostic), "{stderr}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn capture_reuses_configuration_validation() {
+    let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
+        .args(["capture", "--channels", "0"])
+        .output()
+        .expect("run voxd capture with invalid channels");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid channel count"));
 }
 
 #[test]

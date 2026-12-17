@@ -6,3 +6,4 @@ rust-version = "1.85"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "=0.17.3", default-features = false }
+ctrlc = "3.4"

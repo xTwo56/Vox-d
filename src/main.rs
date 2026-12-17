@@ -3,10 +3,11 @@ use std::{env, ffi::OsStr, process::ExitCode};
 #[cfg(target_os = "linux")]
 mod devices;
 
-const USAGE: &str = "Usage: voxd [--help | --version | devices | config]
-       voxd config [--device <id>] [--sample-rate <hz>] [--channels <count>]
+const USAGE: &str = "Usage: voxd [--help | --version | devices | config | capture]
+       voxd <config|capture> [--device <id>] [--sample-rate <hz>] [--channels <count>]
                    [--sample-format <format>]
 
+Press Ctrl+C to stop capture.
 Use device IDs from `voxd devices`.
 Sample formats: i8, i16, i24, i32, i64, u8, u16, u24, u32, u64, f32, f64,
                 dsdu8, dsdu16, dsdu32.";
@@ -19,9 +20,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
-    if option == "config" {
+    if option == "config" || option == "capture" {
         #[cfg(target_os = "linux")]
-        let result = devices::show_config(args);
+        let result = if option == "capture" {
+            devices::capture(args)
+        } else {
+            devices::show_config(args)
+        };
         #[cfg(not(target_os = "linux"))]
         let result = Err("capture configuration requires Linux with ALSA".into());
         return report_result(result);

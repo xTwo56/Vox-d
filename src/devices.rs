@@ -1,3 +1,4 @@
+mod capture;
 mod config;
 mod report;
 
@@ -72,7 +73,9 @@ fn select_input<T, I: Iterator<Item = T>>(
     Ok(device)
 }
 
-pub fn show_config(args: impl Iterator<Item = OsString>) -> Result<(), String> {
+fn resolve(
+    args: impl Iterator<Item = OsString>,
+) -> Result<(Device, Identity, config::NegotiatedConfig), String> {
     let options = Options::parse(args)?;
     let host = open_host()?;
     let device = select_input(
@@ -100,11 +103,74 @@ pub fn show_config(args: impl Iterator<Item = OsString>) -> Result<(), String> {
         &options.overrides,
     )?;
 
+    Ok((device, identity, selected))
+}
+
+pub fn show_config(args: impl Iterator<Item = OsString>) -> Result<(), String> {
+    let (_, identity, selected) = resolve(args)?;
     let mut output = io::stdout().lock();
     let yes_no = |value| if value { "yes" } else { "no" };
     writeln!(output, "Selected input: {identity}\nCapture configuration: {}\nFallback to device default: {}\nDownstream conversion required: {}",
         selected.effective, yes_no(selected.fell_back), yes_no(selected.requires_conversion()))
     .map_err(|error| format!("could not write the capture configuration: {error}"))
+}
+
+pub fn capture(args: impl Iterator<Item = OsString>) -> Result<(), String> {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    let (device, identity, selected) = resolve(args)?;
+    let stopped = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&stopped);
+    let monitor = std::thread::current();
+    ctrlc::set_handler(move || {
+        signal.store(true, Ordering::Relaxed);
+        monitor.unpark();
+    })
+    .map_err(|error| format!("could not install Ctrl+C handler: {error}"))?;
+    let capture::Capture {
+        stream,
+        counters,
+        errors,
+    } = capture::start(&device, selected.effective)?;
+    let started = Instant::now();
+    let print_stats = |label: &str| {
+        let (callbacks, samples, frames) = counters.snapshot();
+        let overflows = counters.overflows.load(Ordering::Relaxed);
+        let elapsed = started.elapsed().as_secs_f64();
+        writeln!(io::stdout().lock(), "{label}: elapsed={elapsed:.2}s callbacks={callbacks} samples={samples} frames={frames} input_overflows={overflows}")
+            .map_err(|error| format!("could not write capture statistics: {error}"))
+    };
+    writeln!(
+        io::stdout().lock(),
+        "Selected input: {identity}\nCapture configuration: {}\nCapturing until Ctrl+C.",
+        selected.effective
+    )
+    .map_err(|error| format!("could not write capture status: {error}"))?;
+    let mut next = started + Duration::from_secs(1);
+    let mut failure = None;
+    while !stopped.load(Ordering::Relaxed) {
+        if let Ok(error) = errors.try_recv() {
+            failure = Some(error);
+            break;
+        }
+        if Instant::now() >= next {
+            print_stats("Capture")?;
+            next = Instant::now() + Duration::from_secs(1);
+        }
+        std::thread::park_timeout(next.saturating_duration_since(Instant::now()));
+    }
+    drop(stream);
+    print_stats("Final")?;
+    match failure.or_else(|| errors.try_recv().ok()) {
+        Some(error) => Err(format!("input stream failed: {error}")),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
