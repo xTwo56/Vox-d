@@ -1,0 +1,241 @@
+//! GStreamer owns all streaming work and the only application audio queue.
+use crate::{
+    SAMPLE_RATE,
+    chunk::{AudioChunk, CHUNK_SAMPLES},
+};
+use gst::{ClockTime, MessageView, prelude::*};
+use gst_app::AppSink;
+use std::time::Duration;
+
+// Eight canonical buffers plus the requested 40 ms Pulse ring target 200 ms.
+pub const BACKLOG: u32 = 8;
+const PERIOD: ClockTime = ClockTime::from_mseconds(20);
+
+pub fn canonical() -> gst::Caps {
+    gst::Caps::builder("audio/x-raw")
+        .field("format", "S16LE")
+        .field("rate", SAMPLE_RATE as i32)
+        .field("channels", 1i32)
+        .field("layout", "interleaved")
+        .build()
+}
+
+pub fn element(name: &str) -> Result<gst::Element, String> {
+    gst::ElementFactory::make(name)
+        .build()
+        .map_err(|e| format!("cannot create {name}: {e}. Check gst-inspect-1.0 {name}"))
+}
+
+pub struct AudioPipeline {
+    pipeline: gst::Pipeline,
+    bus: gst::Bus,
+    source: gst::Element,
+    sink: AppSink,
+    expected: gst::Caps,
+    next_pts: Option<ClockTime>,
+    eos: bool,
+    chunks: u64,
+    discontinuities: u64,
+    gaps: u64,
+}
+
+// This is a transient return value, boxing would allocate once per chunk.
+#[expect(clippy::large_enum_variant)]
+pub enum Delivery {
+    Audio(AudioChunk),
+    Pending,
+    End,
+}
+
+impl AudioPipeline {
+    /// The caller supplies an unparented source with a static raw audio pad.
+    pub fn new(source: gst::Element, requested: &gst::Caps) -> Result<Self, String> {
+        let input = element("capsfilter")?;
+        input.set_property("caps", requested);
+        let convert = element("audioconvert")?;
+        convert.set_property_from_str("dithering", "none");
+        let resample = element("audioresample")?;
+        resample.set_property("quality", 6i32);
+        let output = element("capsfilter")?;
+        let expected = canonical();
+        output.set_property("caps", &expected);
+        let split = element("audiobuffersplit")?;
+        split.set_property("output-buffer-duration", gst::Fraction::new(1, 50));
+        split.set_property("strict-buffer-size", true);
+        split.set_property("gapless", false);
+        split.set_property("alignment-threshold", 62_500u64);
+        split.set_property("discont-wait", 0u64);
+
+        let sink = element("appsink")?
+            .downcast::<AppSink>()
+            .map_err(|_| "unexpected appsink type")?;
+        sink.set_property("sync", false);
+        sink.set_property("enable-last-sample", false);
+        sink.set_max_buffers(BACKLOG);
+        sink.set_leaky_type(gst_app::AppLeakyType::Downstream);
+        sink.set_wait_on_eos(false);
+        let pipeline = gst::Pipeline::new();
+        let chain = [
+            &source,
+            &input,
+            &convert,
+            &resample,
+            &output,
+            &split,
+            sink.upcast_ref(),
+        ];
+        pipeline.add_many(chain).map_err(|e| e.to_string())?;
+        gst::Element::link_many(chain)
+            .map_err(|e| format!("cannot link requested source {requested} to {expected}: {e}"))?;
+        let bus = pipeline.bus().ok_or("missing pipeline bus")?;
+        Ok(Self {
+            pipeline,
+            bus,
+            source,
+            sink,
+            expected,
+            next_pts: None,
+            eos: false,
+            chunks: 0,
+            discontinuities: 0,
+            gaps: 0,
+        })
+    }
+
+    pub fn start(&self) -> Result<(), String> {
+        self.pipeline
+            .set_state(gst::State::Playing)
+            .map(|_| ())
+            .map_err(|e| {
+                self.bus
+                    .pop_filtered(&[gst::MessageType::Error])
+                    .map(|m| failure(&m))
+                    .unwrap_or_else(|| format!("cannot start pipeline: {e}"))
+            })
+    }
+
+    pub fn source_caps(&self) -> Option<gst::Caps> {
+        self.source.static_pad("src")?.current_caps()
+    }
+
+    pub fn chunks(&self) -> u64 {
+        self.chunks
+    }
+
+    pub fn discontinuities(&self) -> u64 {
+        self.discontinuities
+    }
+
+    pub fn gaps(&self) -> u64 {
+        self.gaps
+    }
+
+    pub fn sink(&self) -> &AppSink {
+        &self.sink
+    }
+
+    pub fn finish(&self) -> Result<(), String> {
+        if self.pipeline.send_event(gst::event::Eos::new()) {
+            Ok(())
+        } else {
+            Err("source refused EOS".into())
+        }
+    }
+
+    pub fn stop(&self) -> Result<(), String> {
+        self.pipeline
+            .set_state(gst::State::Null)
+            .map(|_| ())
+            .map_err(|e| format!("cannot stop pipeline: {e}"))
+    }
+
+    /// A finite pull bounds control latency even when no more samples arrive.
+    pub fn poll(&mut self) -> Result<Delivery, String> {
+        for message in self.bus.iter().take(64) {
+            match message.view() {
+                MessageView::Error(_) => return Err(failure(&message)),
+                MessageView::Eos(_) => self.eos = true,
+                MessageView::Latency(_) => self
+                    .pipeline
+                    .recalculate_latency()
+                    .map_err(|e| e.to_string())?,
+                MessageView::ClockLost(_) => return Err("audio clock lost".into()),
+                _ => (),
+            }
+        }
+        let Some(sample) = self.sink.try_pull_sample(PERIOD) else {
+            return Ok(if self.eos {
+                Delivery::End
+            } else {
+                Delivery::Pending
+            });
+        };
+        if !sample
+            .caps()
+            .is_some_and(|c| c.is_fixed() && c.is_subset(&self.expected))
+        {
+            return Err(format!("unexpected downstream caps: {:?}", sample.caps()));
+        }
+        let buffer = sample.buffer().ok_or("sample has no audio buffer")?;
+        if buffer.size() != CHUNK_SAMPLES * 2 || buffer.duration() != Some(PERIOD) {
+            return Err(format!(
+                "invalid audio chunk: {} bytes, duration {:?}",
+                buffer.size(),
+                buffer.duration()
+            ));
+        }
+        let flags = buffer.flags();
+        if flags.contains(gst::BufferFlags::CORRUPTED) {
+            return Err(format!("invalid audio buffer flags {flags:?}"));
+        }
+        let pts = buffer.pts();
+        let discontinuity = if self.chunks == 0 {
+            self.sink.dropped() > 0
+        } else {
+            flags.contains(gst::BufferFlags::DISCONT) || self.next_pts != pts
+        };
+        self.next_pts = pts.and_then(|p| p.checked_add(PERIOD));
+        let map = buffer.map_readable().map_err(|e| e.to_string())?;
+        let mut samples = [0; CHUNK_SAMPLES];
+        for (out, pair) in samples.iter_mut().zip(map.chunks_exact(2)) {
+            *out = i16::from_le_bytes([pair[0], pair[1]]);
+        }
+        let gap = flags.contains(gst::BufferFlags::GAP);
+        if gap && samples.iter().any(|&s| s != 0) {
+            return Err("non-silent payload flagged GAP".into());
+        }
+        self.gaps += u64::from(gap);
+        let chunk = AudioChunk {
+            gap,
+            samples,
+            sequence: self.chunks,
+            start_sample: self.chunks * CHUNK_SAMPLES as u64,
+            pts: pts.map(|t| Duration::from_nanos(t.nseconds())),
+            discontinuity,
+        };
+        self.chunks += 1;
+        self.discontinuities += u64::from(discontinuity);
+        Ok(Delivery::Audio(chunk))
+    }
+}
+
+fn failure(message: &gst::MessageRef) -> String {
+    if let MessageView::Error(err) = message.view() {
+        format!(
+            "{}: {} ({})",
+            err.src()
+                .map(|s| s.path_string().to_string())
+                .unwrap_or_default(),
+            err.error(),
+            err.debug().as_deref().unwrap_or("no details")
+        )
+    } else {
+        "pipeline failure".into()
+    }
+}
+
+impl Drop for AudioPipeline {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}

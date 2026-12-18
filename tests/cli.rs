@@ -26,7 +26,11 @@ fn help_matches_running_without_arguments() {
 #[test]
 fn config_rejects_invalid_options_before_querying_audio() {
     for (args, diagnostic) in [
-        (["--device", "USB microphone"], "invalid ALSA device ID"),
+        (["--device", "USB microphone"], "invalid Pulse device ID"),
+        (["--device", "alsa:default"], "invalid Pulse device ID"),
+        (["--device", "pulse:"], "invalid Pulse device ID"),
+        (["--sample-format", "dsdu8"], "does not support"),
+        (["--sample-format", "f64"], "does not support"),
         (["--sample-rate", "0"], "invalid sample rate"),
         (["--channels", "0"], "invalid channel count"),
         (["--sample-format", "pcm"], "unknown sample format"),

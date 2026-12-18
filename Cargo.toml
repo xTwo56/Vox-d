@@ -5,6 +5,6 @@ edition = "2024"
 rust-version = "1.85"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-cpal = { version = "=0.17.3", default-features = false }
 ctrlc = "3.4"
-rubato = "0.16.2"
+gst = { package = "gstreamer", version = "0.24.4", features = ["v1_28"] }
+gst-app = { package = "gstreamer-app", version = "0.24.4", features = ["v1_28"] }
