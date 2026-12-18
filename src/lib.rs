@@ -3,6 +3,7 @@
 use cpal::{SampleFormat, SupportedStreamConfig};
 use std::fmt;
 
+pub mod chunk;
 pub mod normalise;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,8 +13,10 @@ pub struct CaptureConfig {
     pub sample_format: SampleFormat,
 }
 
+pub const SAMPLE_RATE: u32 = 16_000;
+
 pub const PREFERRED: CaptureConfig = CaptureConfig {
-    sample_rate: 16_000,
+    sample_rate: SAMPLE_RATE,
     channels: 1,
     sample_format: SampleFormat::I16,
 };

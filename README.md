@@ -70,8 +70,7 @@ On Linux, construct `voxd::normalise::Normaliser::new(config)` with the negotiat
 interleaved slices matching the configured PCM type. Each call appends available
 16 kHz mono i16 samples to the caller's `Vec<i16>`. Consume and clear that vector
 to reuse its capacity. The normaliser owns one stream's state. It runs synchronously
-outside the capture callback. Output chunking and live integration are deferred
-to stages 6 and 8 respectively.
+outside the capture callback. Live pipeline integration is deferred to Stage 8.
 
 Canonical input passes through exactly. Other input uses CPAL's sample conversions
 to f32, centring unsigned PCM on its midpoint and scaling signed PCM by the
@@ -97,3 +96,23 @@ frame, zero-pads the filter input, drains delayed audio and resets the stream.
 Only the final partial block needs rounding, so total output is the nearest
 integer to `complete_frames * 16000 / input_rate` (ties up). Calling `reset()`
 directly discards pending audio and filter history without emitting samples.
+
+## Fixed-duration audio chunks
+
+Feed normalised samples to `voxd::chunk::Chunker::process(&samples, emit)`.
+The chunker borrows the input only for the call. It keeps one fixed array and
+counters, with no heap allocation or output queue. The callback runs synchronously
+and takes ownership of each `AudioChunk` as soon as it is complete. It can
+consume the chunk immediately or move it downstream. Empty slices have no effect.
+
+Each chunk owns `[i16; 320]`, exactly 20 ms of 16 kHz mono PCM. The first
+chunk has `sequence` and `start_sample` equal to zero. Each subsequent chunk
+advances by one sequence number and 320 samples. `timestamp()` returns a
+`Duration` measured from the first normalised sample. It converts the integer
+sample position directly, so timing is independent of callback arrival times
+and does not accumulate rounding errors.
+
+At end of stream, flush the normaliser and pass its remaining output through
+the chunker before calling `finish()`. This discards any trailing 0–319 samples
+without padding, returns the discarded count and resets both indices for the
+next stream. Use `reset()` to abandon a stream and its partial chunk immediately.
