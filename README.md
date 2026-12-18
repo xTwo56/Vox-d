@@ -62,3 +62,38 @@ to the shell.
 
 Capture uses the backend's default buffer size and processes borrowed blocks in
 their negotiated PCM format. It retains only counters. DSD capture is unsupported.
+
+## Streaming audio normalisation
+
+On Linux, construct `voxd::normalise::Normaliser::new(config)` with the negotiated
+`voxd::CaptureConfig`. Call `process(&samples, &mut output)` with borrowed
+interleaved slices matching the configured PCM type. Each call appends available
+16 kHz mono i16 samples to the caller's `Vec<i16>`. Consume and clear that vector
+to reuse its capacity. The normaliser owns one stream's state. It runs synchronously
+outside the capture callback. Output chunking and live integration are deferred
+to stages 6 and 8 respectively.
+
+Canonical input passes through exactly. Other input uses CPAL's sample conversions
+to f32, centring unsigned PCM on its midpoint and scaling signed PCM by the
+magnitude of its minimum. NaN becomes silence. Values outside [-1, 1], including
+infinities, clip to the nearest endpoint. A running sum and channel count carry
+partial frames across calls. Each complete frame yields the arithmetic mean of
+its channels. After optional filtering, samples are multiplied by 32768, rounded
+to nearest (ties away from zero) and saturated to the i16 range.
+
+The supported range is 8000–192000 Hz to bound FFT memory. At 16000 Hz conversion
+skips resampling. Otherwise rubato's single-channel `FftFixedInOut<f32>` applies
+a Blackman-Harris² windowed sinc low-pass filter with FFT overlap-add. It rounds
+the requested 20 ms input block up to an exact integer rate ratio. At 44100 and
+48000 Hz, 882 and 960 input frames respectively produce 320 output frames.
+The first block must fill before output starts. The normaliser skips rubato's
+initial delay of half an output block (160 samples or 10 ms at these rates).
+Unusual rates relatively prime to 16000 can require a full second per block.
+The FFT workspace, overlap, one mono input block and one output block are reused
+even when a call supplies many blocks.
+
+Call `flush(&mut output)` at end of stream. It discards any incomplete channel
+frame, zero-pads the filter input, drains delayed audio and resets the stream.
+Only the final partial block needs rounding, so total output is the nearest
+integer to `complete_frames * 16000 / input_rate` (ties up). Calling `reset()`
+directly discards pending audio and filter history without emitting samples.

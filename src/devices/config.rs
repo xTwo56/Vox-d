@@ -1,43 +1,12 @@
 use std::{
     ffi::OsString,
-    fmt,
     num::{NonZeroU16, NonZeroU32},
 };
 
-use cpal::{DeviceId, HostId, SampleFormat, SupportedStreamConfig, SupportedStreamConfigRange};
+use cpal::{DeviceId, HostId, SampleFormat, SupportedStreamConfigRange};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CaptureConfig {
-    pub(super) sample_rate: u32,
-    pub(super) channels: u16,
-    pub(super) sample_format: SampleFormat,
-}
-
-pub(super) const PREFERRED: CaptureConfig = CaptureConfig {
-    sample_rate: 16_000,
-    channels: 1,
-    sample_format: SampleFormat::I16,
-};
-
-impl From<SupportedStreamConfig> for CaptureConfig {
-    fn from(config: SupportedStreamConfig) -> Self {
-        Self {
-            sample_rate: config.sample_rate(),
-            channels: config.channels(),
-            sample_format: config.sample_format(),
-        }
-    }
-}
-
-impl fmt::Display for CaptureConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} Hz, {} channel(s), {}",
-            self.sample_rate, self.channels, self.sample_format
-        )
-    }
-}
+pub(super) use voxd::CaptureConfig;
+use voxd::PREFERRED;
 
 #[derive(Default)]
 pub(super) struct Overrides {
