@@ -66,6 +66,8 @@ impl AudioPipeline {
         split.set_property("alignment-threshold", 62_500u64);
         split.set_property("discont-wait", 0u64);
 
+        preserve_silent_pcm(&resample, &split)?;
+
         let sink = element("appsink")?
             .downcast::<AppSink>()
             .map_err(|_| "unexpected appsink type")?;
@@ -238,4 +240,76 @@ impl Drop for AudioPipeline {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+// GStreamer 1.28.9's audioresample GAP shortcut advances the filter without
+// forwarding its output, then timestamps fewer samples than the payload.
+// Carry the silent interval past the filter and splitter on this streaming
+// path. No sample storage or side channel to the appsink consumer is needed.
+fn preserve_silent_pcm(resample: &gst::Element, split: &gst::Element) -> Result<(), String> {
+    use gst::{BufferFlags, PadProbeReturn, PadProbeType};
+    use std::sync::{Arc, Mutex};
+
+    let interval = Arc::new(Mutex::new(None::<(ClockTime, ClockTime)>));
+    let input = interval.clone();
+    resample
+        .static_pad("sink")
+        .ok_or("missing resampler sink")?
+        .add_probe(PadProbeType::BUFFER, move |_, info| {
+            let Some(buffer) = info.buffer_mut() else {
+                return PadProbeReturn::Ok;
+            };
+            if buffer.flags().contains(BufferFlags::DISCONT) {
+                *input.lock().unwrap() = None;
+            }
+            if !buffer.flags().contains(BufferFlags::GAP)
+                || buffer.flags().contains(BufferFlags::CORRUPTED)
+            {
+                return PadProbeReturn::Ok;
+            }
+            if let Some((start, end)) = span(buffer).filter(|_| silent(buffer)) {
+                let mut range = input.lock().unwrap();
+                let first = match *range {
+                    Some((first, last)) if last == start => first,
+                    _ => start,
+                };
+                *range = Some((first, end));
+                buffer.make_mut().unset_flags(BufferFlags::GAP);
+            }
+            PadProbeReturn::Ok
+        })
+        .ok_or("cannot monitor GAP input")?;
+
+    split
+        .static_pad("src")
+        .ok_or("missing splitter source")?
+        .add_probe(PadProbeType::BUFFER, move |_, info| {
+            let Some(buffer) = info.buffer_mut() else {
+                return PadProbeReturn::Ok;
+            };
+            let range = *interval.lock().unwrap();
+            if let (Some((first, last)), Some((start, end))) = (range, span(buffer)) {
+                // A filter tail can cross a silence boundary. Never mark ringing
+                // or a mixed chunk as neutral audio.
+                if first <= start && end <= last && silent(buffer) {
+                    buffer.make_mut().set_flags(BufferFlags::GAP);
+                }
+            }
+            PadProbeReturn::Ok
+        })
+        .ok_or("cannot restore GAP metadata")?;
+    Ok(())
+}
+
+fn span(buffer: &gst::BufferRef) -> Option<(ClockTime, ClockTime)> {
+    let pts = buffer.pts()?;
+    let end = pts.checked_add(buffer.duration()?)?;
+    (end > pts).then_some((pts, end))
+}
+
+fn silent(buffer: &gst::BufferRef) -> bool {
+    buffer.size() > 0
+        && buffer
+            .map_readable()
+            .is_ok_and(|map| map.iter().all(|&byte| byte == 0))
 }

@@ -133,12 +133,30 @@ The aggregate drop count remains useful when PTS is missing. Missing timing
 and upstream loss can prevent exact gap localisation. Start a new recognition
 segment at a discontinuity.
 
-A zero-filled buffer labelled GAP by GStreamer is delivered with `gap=true`
-and counted separately. Corrupt or non-silent GAP buffers fail validation.
-A one-second GAP-marked stereo silence fixture produced 49 complete chunks
-at both 44.1 and 48 kHz on 1.28.9. The native resampler's GAP handling left
-a partial terminal block. Ordinary PCM silence and normal tones have separate
-tests. No missing chunk is fabricated.
+### GAP buffers and continuity
+
+GStreamer 1.28.9's [audioresample GAP path](https://github.com/GStreamer/gstreamer/blob/1.28.9/subprojects/gst-plugins-base/gst/audioresample/gstaudioresample.c#L761-L867)
+can produce a duration shorter than the PCM payload. At 48 kHz the first
+20 ms GAP input produced 272 samples (17 ms) labelled 11 ms. The next PTS
+triggered the strict splitter to discard those 272 samples. EOS left 48
+more. Repeated transitions also affected the following tones.
+
+Vox-d checks timed GAP buffers after conversion to mono S16LE. For a
+readable, nonempty, all-zero payload without a corruption flag, it saves the
+interval and temporarily clears GAP so the native resampler processes the
+actual PCM and filter history. The splitter output probe marks complete,
+entirely silent chunks inside that interval as GAP. Filter tails and mixed
+chunks keep their audio. Only the latest contiguous interval is retained,
+so closely spaced intervals shorter than the processing delay may lose
+metadata. DISCONT resets the interval. Untimed buffers follow native handling.
+Ordinary zeros do not establish a GAP interval. A GAP event has no PCM
+payload and passes through untouched. Missing audio and queue drops still
+use the discontinuity and loss policy above.
+
+The unpaced continuity tests use bounded backpressure to exclude test
+consumer starvation. They compare marked and unmarked PCM sample for
+sample across 1, 10 and 60 seconds. The separate paced overload test uses
+the production drop policy.
 
 ## Control, metrics and failure policy
 

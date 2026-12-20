@@ -314,16 +314,9 @@ fn check_paced_stereo(wave: &str) {
         stream.start().unwrap();
         let chunks = pull(&mut stream).unwrap();
         if wave == "silence" {
-            // audioresample treats explicitly marked GAP buffers specially.
-            // On 1.28.9 its drain can leave a partial last 20 ms buffer.
-            eprintln!(
-                "{rate} Hz GAP chunks={} flagged={} discontinuities={}",
-                chunks.len(),
-                stream.gaps(),
-                stream.discontinuities()
-            );
-            assert!((49..=50).contains(&chunks.len()));
-            assert!(stream.gaps() > 0);
+            assert_eq!(chunks.len(), 50, "{rate} Hz");
+            assert_eq!(stream.gaps(), 50);
+            assert_eq!(stream.discontinuities(), 0);
             assert!(chunks.iter().all(|c| c.samples == [0; 320]));
         } else {
             assert_eq!(chunks.len(), 50, "{rate} Hz");
