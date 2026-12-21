@@ -8,3 +8,4 @@ rust-version = "1.85"
 ctrlc = "3.4"
 gst = { package = "gstreamer", version = "0.24.4", features = ["v1_28"] }
 gst-app = { package = "gstreamer-app", version = "0.24.4", features = ["v1_28"] }
+webrtc-vad = "0.4.0"

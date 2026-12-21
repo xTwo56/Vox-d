@@ -362,3 +362,27 @@ fn pts_jump_without_flag_is_visible_to_the_consumer() {
     assert_eq!(chunks[1].timestamp(), Duration::from_millis(20));
     assert_eq!(chunks[1].pts, Some(Duration::from_millis(40)));
 }
+
+#[test]
+fn gstreamer_delivers_every_speech_fixture_chunk_to_vad() {
+    use voxd::vad::{Detector, Sensitivity};
+
+    setup();
+    let (source, mut stream) = app(&canonical());
+    // This fixture is unpaced. Exercise VAD with all audio present, leaving
+    // the distinct production overflow behaviour to the paced overload test.
+    stream.sink().set_leaky_type(gst_app::AppLeakyType::None);
+    let pcm = include_bytes!("fixtures/jfk-speech.s16le");
+    send(&source, pcm.to_vec(), 16000, 0, pcm.len() as u64 / 2, false);
+    source.end_of_stream().unwrap();
+
+    let chunks = pull(&mut stream).unwrap();
+    assert_eq!(chunks.len(), 150);
+    assert_eq!(stream.sink().dropped(), 0);
+    let mut detector = Detector::new(Sensitivity::default());
+    let mut speech = 0;
+    for chunk in chunks {
+        speech += usize::from(detector.classify(chunk).unwrap().speech);
+    }
+    assert!(speech > 0);
+}

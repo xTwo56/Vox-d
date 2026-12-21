@@ -15,6 +15,7 @@ use std::{
 use voxd::{
     chunk::CHUNK_SAMPLES,
     pipeline::{self, AudioPipeline, Delivery},
+    vad::{Detector, Sensitivity},
 };
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -51,9 +52,21 @@ fn execute(
     heartbeat: &SyncSender<()>,
 ) -> Result<(), String> {
     let options = Options::parse(args)?;
-    if command == "capture" {
+    let sensitivity = if command == "capture" {
+        let mode = std::env::var_os("VOXD_VAD_MODE");
+        let sensitivity = match mode {
+            None => Sensitivity::default(),
+            Some(mode) => mode
+                .to_str()
+                .and_then(|mode| mode.parse::<u8>().ok())
+                .and_then(|mode| Sensitivity::try_from(mode).ok())
+                .ok_or("VOXD_VAD_MODE must be 0, 1, 2, or 3")?,
+        };
         ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())?;
-    }
+        sensitivity
+    } else {
+        Sensitivity::default()
+    };
     gst::init().map_err(|e| format!("GStreamer initialization failed: {e}"))?;
     if gst::version() < (1, 28, 0, 0) {
         return Err("Vox-d requires GStreamer 1.28 or newer".into());
@@ -92,7 +105,14 @@ fn execute(
         )
         .map_err(|e| e.to_string());
     }
-    capture(stream, &source, &devices.0.bus(), &mic.id, heartbeat)
+    capture(
+        stream,
+        &source,
+        &devices.0.bus(),
+        &mic.id,
+        heartbeat,
+        sensitivity,
+    )
 }
 
 struct Inputs(gst::DeviceProvider);
@@ -202,14 +222,20 @@ fn capture(
     devices: &gst::Bus,
     id: &str,
     heartbeat: &SyncSender<()>,
+    sensitivity: Sensitivity,
 ) -> Result<(), String> {
     let _ = heartbeat.try_send(());
     let start = Instant::now();
+    let mut detector = Detector::new(sensitivity);
+    let mut vad_stats = (std::env::var_os("VOXD_VAD_STATS").as_deref() == Some(OsStr::new("1")))
+        .then(VadStats::default);
     stream.start()?;
     let mut last = start;
     let mut report = start;
     let mut shutdown = None;
     let mut last_pts = None;
+    let mut levels = (std::env::var_os("VOXD_AUDIO_LEVELS").as_deref() == Some(OsStr::new("1")))
+        .then(AudioLevels::default);
     loop {
         if STOP.load(Ordering::Relaxed) && shutdown.is_none() {
             shutdown = Some(Instant::now());
@@ -230,8 +256,20 @@ fn capture(
         }
         match stream.poll()? {
             Delivery::Audio(chunk) => {
+                let classified = detector.classify(chunk)?;
+                if let Some(stats) = &mut vad_stats {
+                    if classified.speech {
+                        stats.speech += 1;
+                    } else {
+                        stats.non_speech += 1;
+                    }
+                }
+                let chunk = classified.chunk;
                 last = Instant::now();
                 last_pts = chunk.pts;
+                if let Some(levels) = &mut levels {
+                    levels.observe(&chunk.samples);
+                }
                 if chunk.sequence == 0 {
                     let caps = stream.source_caps().ok_or("no negotiated source caps")?;
                     check_route(source, id)?;
@@ -256,13 +294,29 @@ fn capture(
         }
         if report.elapsed() >= Duration::from_secs(1) {
             check_route(source, id)?;
-            writeln!(io::stdout(), "{}", stats(&stream, "Capture", last_pts))
-                .map_err(|e| e.to_string())?;
+            writeln!(
+                io::stdout(),
+                "{}",
+                stats(
+                    &stream,
+                    "Capture",
+                    last_pts,
+                    levels.as_mut().map(std::mem::take),
+                    vad_stats.as_mut().map(std::mem::take),
+                )
+            )
+            .map_err(|e| e.to_string())?;
             let _ = heartbeat.try_send(());
             report = Instant::now();
         }
     }
-    let totals = stats(&stream, "Final", last_pts);
+    let totals = stats(
+        &stream,
+        "Final",
+        last_pts,
+        levels.as_mut().map(std::mem::take),
+        vad_stats,
+    );
     stream.stop()?;
     writeln!(
         io::stdout(),
@@ -282,10 +336,47 @@ fn check_route(source: &gst::Element, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn stats(stream: &AudioPipeline, label: &str, pts: Option<Duration>) -> String {
+#[derive(Default)]
+struct AudioLevels {
+    samples: u64,
+    sum_squares: f64,
+    peak: u16,
+}
+
+impl AudioLevels {
+    fn observe(&mut self, samples: &[i16]) {
+        self.samples += samples.len() as u64;
+        for &sample in samples {
+            let amplitude = f64::from(sample);
+            self.sum_squares += amplitude * amplitude;
+            self.peak = self.peak.max(sample.unsigned_abs());
+        }
+    }
+
+    fn reading(&self) -> Option<(f64, f64)> {
+        (self.samples != 0).then(|| {
+            let rms = (self.sum_squares / self.samples as f64).sqrt();
+            (rms / 32768.0, f64::from(self.peak) / 32768.0)
+        })
+    }
+}
+
+#[derive(Default)]
+struct VadStats {
+    speech: u64,
+    non_speech: u64,
+}
+
+fn stats(
+    stream: &AudioPipeline,
+    label: &str,
+    pts: Option<Duration>,
+    levels: Option<AudioLevels>,
+    vad_stats: Option<VadStats>,
+) -> String {
     let sink = stream.sink();
     let chunks = stream.chunks();
-    format!(
+    let mut report = format!(
         "{label}: sink_in={} received_buffers={} received_frames={} chunks={chunks} \
          audio_ms={} queued={} dropped_buffers={} gap_buffers={} discontinuities={} \
          last_pts={pts:?} upstream_loss=unknown",
@@ -297,12 +388,44 @@ fn stats(stream: &AudioPipeline, label: &str, pts: Option<Duration>) -> String {
         sink.dropped(),
         stream.gaps(),
         stream.discontinuities()
-    )
+    );
+    if let Some(levels) = levels {
+        use std::fmt::Write as _;
+        if let Some((rms, peak)) = levels.reading() {
+            let _ = write!(
+                report,
+                " level_samples={} rms={rms:.6} peak={peak:.6}",
+                levels.samples
+            );
+        } else {
+            report.push_str(" level_samples=0 rms=unavailable peak=unavailable");
+        }
+    }
+    if let Some(vad) = vad_stats {
+        use std::fmt::Write as _;
+        let _ = write!(
+            report,
+            " vad_speech={} vad_non_speech={}",
+            vad.speech, vad.non_speech
+        );
+    }
+    report
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn levels_aggregate_samples_and_reset_between_reports() {
+        let mut levels = AudioLevels::default();
+        assert_eq!(levels.reading(), None);
+        levels.observe(&[0, 0]);
+        assert_eq!(levels.reading(), Some((0.0, 0.0)));
+        levels.observe(&[i16::MIN, 0]);
+        assert_eq!(std::mem::take(&mut levels).reading(), Some((0.5, 1.0)));
+        assert_eq!(levels.reading(), None);
+    }
+
     fn mic(id: &str, default: bool) -> Microphone {
         Microphone {
             id: id.into(),

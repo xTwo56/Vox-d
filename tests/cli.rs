@@ -98,3 +98,18 @@ fn devices_rejects_extra_arguments_before_querying_audio() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument \"--unknown\""));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn capture_rejects_invalid_vad_mode_before_connecting_to_audio() {
+    let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
+        .env("VOXD_VAD_MODE", "4")
+        .arg("capture")
+        .output()
+        .expect("run voxd capture with invalid VAD mode");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("VOXD_VAD_MODE must be 0, 1, 2, or 3")
+    );
+}
