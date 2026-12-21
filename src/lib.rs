@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 
+pub mod asr;
 pub mod chunk;
 pub mod pipeline;
 pub mod segmentation;

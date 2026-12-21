@@ -113,3 +113,26 @@ fn capture_rejects_invalid_vad_mode_before_connecting_to_audio() {
         String::from_utf8_lossy(&output.stderr).contains("VOXD_VAD_MODE must be 0, 1, 2, or 3")
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn transcribe_checks_arguments_and_model_before_inference() {
+    for (args, error) in [
+        (vec!["transcribe"], "WAV file"),
+        (vec!["transcribe", "speech.wav"], "VOXD_ASR_MODEL"),
+        (vec!["transcribe", "--model"], "requires a path"),
+        (
+            vec!["transcribe", "--model", "Cargo.toml", "speech.wav"],
+            "checksum mismatch",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
+            .env_remove("VOXD_ASR_MODEL")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(error));
+    }
+}

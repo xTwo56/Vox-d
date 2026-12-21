@@ -52,7 +52,7 @@ impl Config {
             return Err("minimum speech must be positive and fit after pre-roll");
         }
         let frames = |duration: Duration| {
-            if duration.as_nanos() % FRAME.as_nanos() != 0 {
+            if !duration.as_nanos().is_multiple_of(FRAME.as_nanos()) {
                 return Err("durations must be multiples of 20 ms");
             }
             Ok((duration.as_nanos() / FRAME.as_nanos()) as usize)

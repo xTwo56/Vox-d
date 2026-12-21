@@ -2,10 +2,11 @@
 name = "voxd"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ctrlc = "3.4"
 gst = { package = "gstreamer", version = "0.24.4", features = ["v1_28"] }
 gst-app = { package = "gstreamer-app", version = "0.24.4", features = ["v1_28"] }
 webrtc-vad = "0.4.0"
+whisper-rs = "0.16.0"

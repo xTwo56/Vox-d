@@ -293,10 +293,10 @@ fn capture(
                         )
                         .map_err(|e| e.to_string())?;
                     }
-                    if let Some(completed) = segmenter.push(classified) {
-                        if let Some(stats) = &mut segment_stats {
-                            stats.observe(completed);
-                        }
+                    if let Some(completed) = segmenter.push(classified)
+                        && let Some(stats) = &mut segment_stats
+                    {
+                        stats.observe(completed);
                     }
                 }
                 Delivery::End => {
@@ -330,10 +330,10 @@ fn capture(
         }
     })();
     let reason = result.as_ref().copied().unwrap_or(CaptureEnd::Failure);
-    if let Some(completed) = segmenter.end_capture(reason) {
-        if let Some(stats) = &mut segment_stats {
-            stats.observe(completed);
-        }
+    if let Some(completed) = segmenter.end_capture(reason)
+        && let Some(stats) = &mut segment_stats
+    {
+        stats.observe(completed);
     }
 
     let mut totals = stats(

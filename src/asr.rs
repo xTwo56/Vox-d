@@ -1,0 +1,274 @@
+//! Synchronous CPU recognition for one bounded, independent request at a time.
+use crate::{SAMPLE_RATE, chunk::CHUNK_SAMPLES, pipeline, segmentation::Segment};
+use gst::{ClockTime, MessageView, glib, prelude::*};
+use gst_app::AppSink;
+use std::{
+    fs,
+    io::Read,
+    path::Path,
+    time::{Duration, Instant},
+};
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+
+const MAX_SAMPLES: usize = SAMPLE_RATE as usize * 300;
+
+#[derive(Debug)]
+pub struct Transcript {
+    pub text: String,
+    /// Delivered sample timeline for a segment, zero-based for a WAV.
+    pub start: Duration,
+    pub end: Duration,
+    pub start_pts: Option<Duration>,
+    pub inference: Duration,
+}
+
+pub struct Recognizer {
+    context: WhisperContext,
+}
+
+impl Recognizer {
+    /// Accept official multilingual Tiny and Base GGML files. Verify the same
+    /// bytes passed to the native loader against whisper.cpp/models/README.md.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        const MAX_BYTES: u64 = 150 * 1024 * 1024;
+        let file = fs::File::open(path).map_err(|e| format!("open model {path:?}: {e}"))?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_BYTES {
+            return Err(format!(
+                "invalid model {path:?}: expected a local multilingual Tiny or Base GGML file"
+            ));
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("read model {path:?}: {e}"))?;
+        let mut checksum =
+            glib::Checksum::new(glib::ChecksumType::Sha1).ok_or("checksum unavailable")?;
+        checksum.update(&bytes);
+        match checksum.string().as_deref() {
+            Some(
+                "bd577a113a864445d4c299885e0cb97d4ba92b5f"
+                | "465707469ff3a37a2b9b8d8f89f2f99de7299dac",
+            ) => (),
+            _ => {
+                return Err(format!(
+                    "invalid model {path:?}: checksum mismatch, expected official ggml-tiny.bin or ggml-base.bin"
+                ));
+            }
+        }
+        let mut options = WhisperContextParameters::default();
+        options.use_gpu(false);
+        let context = WhisperContext::new_from_buffer_with_params(&bytes, options)
+            .map_err(|e| format!("load model {path:?}: {e}"))?;
+        Ok(Self { context })
+    }
+
+    pub fn transcribe_segment(&self, segment: &Segment) -> Result<Transcript, String> {
+        let frames = segment.frames();
+        let mut samples = vec![0.0; frames.len() * CHUNK_SAMPLES];
+        for (frame, output) in frames.iter().zip(samples.chunks_exact_mut(CHUNK_SAMPLES)) {
+            whisper_rs::convert_integer_to_float_audio(&frame.chunk.samples, output)
+                .map_err(|e| format!("convert speech PCM: {e}"))?;
+        }
+        self.recognize(
+            &samples,
+            segment.start(),
+            frames.first().and_then(|f| f.chunk.pts),
+        )
+    }
+
+    pub fn transcribe_file(&self, path: &Path) -> Result<Transcript, String> {
+        self.recognize(&decode_wav(path)?, Duration::ZERO, None)
+    }
+
+    fn recognize(
+        &self,
+        samples: &[f32],
+        start: Duration,
+        start_pts: Option<Duration>,
+    ) -> Result<Transcript, String> {
+        validate_length(samples.len())?;
+        let mut state = self
+            .context
+            .create_state()
+            .map_err(|e| format!("create Whisper state: {e}"))?;
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        params.set_language(None);
+        params.set_translate(false);
+        params.set_no_context(true);
+        params.set_print_special(false);
+        params.set_print_progress(false);
+        params.set_print_realtime(false);
+        params.set_print_timestamps(false);
+        let before = Instant::now();
+        state
+            .full(params, samples)
+            .map_err(|e| format!("Whisper inference failed: {e}"))?;
+        let inference = before.elapsed();
+        let mut text = String::new();
+        for part in state.as_iter() {
+            text.push_str(
+                &part
+                    .to_str_lossy()
+                    .map_err(|e| format!("read transcript: {e}"))?,
+            );
+        }
+        Ok(Transcript {
+            text: text.trim().to_owned(),
+            start,
+            end: start
+                + Duration::from_nanos(samples.len() as u64 * 1_000_000_000 / SAMPLE_RATE as u64),
+            start_pts,
+            inference,
+        })
+    }
+}
+
+fn validate_length(count: usize) -> Result<(), String> {
+    if count == 0 {
+        return Err("empty audio input".into());
+    }
+    if count < SAMPLE_RATE as usize / 10 {
+        return Err("Whisper requires at least 100 ms of audio".into());
+    }
+    if count > MAX_SAMPLES {
+        return Err("audio exceeds the five-minute request limit".into());
+    }
+    Ok(())
+}
+
+// Offline decoding needs lossless backpressure and the entire terminal buffer.
+fn decode_wav(path: &Path) -> Result<Vec<f32>, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("open audio {path:?}: {e}"))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("expected a nonempty local WAV file".into());
+    }
+    gst::init().map_err(|e| e.to_string())?;
+    let pipeline = gst::Pipeline::new();
+    let source = pipeline::element("filesrc")?;
+    source.set_property("location", path.to_str().ok_or("audio path must be UTF-8")?);
+    let parser = pipeline::element("wavparse")?;
+    let convert = pipeline::element("audioconvert")?;
+    convert.set_property_from_str("dithering", "none");
+    let resample = pipeline::element("audioresample")?;
+    resample.set_property("quality", 6i32);
+    let sink = AppSink::builder()
+        .caps(&pipeline::canonical())
+        .max_buffers(2)
+        .sync(false)
+        .build();
+    let chain = [&source, &parser, &convert, &resample, sink.upcast_ref()];
+    pipeline.add_many(chain).map_err(|e| e.to_string())?;
+    gst::Element::link_many(chain).map_err(|e| format!("link WAV decoder: {e}"))?;
+    let result = read_audio(&pipeline, &sink);
+    let stopped = pipeline.set_state(gst::State::Null);
+    let samples = result.map_err(|e| format!("decode {path:?} as PCM WAV: {e}"))?;
+    stopped.map_err(|e| format!("stop WAV decoder: {e}"))?;
+    Ok(samples)
+}
+
+fn read_audio(pipeline: &gst::Pipeline, sink: &AppSink) -> Result<Vec<f32>, String> {
+    let bus = pipeline.bus().ok_or("missing WAV pipeline bus")?;
+    pipeline
+        .set_state(gst::State::Playing)
+        .map_err(|e| e.to_string())?;
+    let mut samples = Vec::new();
+    let mut progress = Instant::now();
+    loop {
+        if let Some(sample) = sink.try_pull_sample(ClockTime::from_mseconds(100)) {
+            let buffer = sample.buffer().ok_or("missing PCM buffer")?;
+            if buffer.flags().contains(gst::BufferFlags::CORRUPTED) {
+                return Err("corrupt PCM buffer".into());
+            }
+            let data = buffer.map_readable().map_err(|e| e.to_string())?;
+            if data.len() % 2 != 0 {
+                return Err("misaligned PCM".into());
+            }
+            if data.len() / 2 > MAX_SAMPLES - samples.len() {
+                return Err("audio exceeds the five-minute request limit".into());
+            }
+            samples.extend(
+                data.chunks_exact(2)
+                    .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0),
+            );
+            progress = Instant::now();
+        } else {
+            for msg in bus.iter() {
+                match msg.view() {
+                    MessageView::Error(e) => return Err(e.error().to_string()),
+                    MessageView::Eos(_) => {
+                        validate_length(samples.len())?;
+                        return Ok(samples);
+                    }
+                    _ => (),
+                }
+            }
+            if progress.elapsed() > Duration::from_secs(10) {
+                return Err("WAV decoder stalled".into());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_empty_short_and_oversized_requests() {
+        for count in [0, 1599, MAX_SAMPLES + 1] {
+            assert!(validate_length(count).is_err());
+        }
+        for count in [1600, MAX_SAMPLES] {
+            assert!(validate_length(count).is_ok());
+        }
+    }
+
+    #[test]
+    fn rejects_missing_and_invalid_models_and_unsupported_audio() {
+        assert!(Recognizer::load(Path::new("Cargo.toml")).is_err());
+        assert!(Recognizer::load(Path::new("missing-model.bin")).is_err());
+        assert!(decode_wav(Path::new("Cargo.toml")).is_err());
+    }
+
+    #[test]
+    fn wav_preserves_partial_pcm_tail_and_resamples_stereo() {
+        for (rate, channels, frames) in
+            [(16000u32, 1u16, 48001u32), (48000, 2, 48000), (16000, 1, 0)]
+        {
+            let path =
+                std::env::temp_dir().join(format!("voxd-wav-{}-{frames}.wav", std::process::id()));
+            let bytes = frames * u32::from(channels) * 2;
+            let mut wav = b"RIFF".to_vec();
+            wav.extend((36 + bytes).to_le_bytes());
+            wav.extend(b"WAVEfmt ");
+            wav.extend(16u32.to_le_bytes());
+            wav.extend(1u16.to_le_bytes());
+            wav.extend(channels.to_le_bytes());
+            wav.extend(rate.to_le_bytes());
+            wav.extend((rate * u32::from(channels) * 2).to_le_bytes());
+            wav.extend((channels * 2).to_le_bytes());
+            wav.extend(16u16.to_le_bytes());
+            wav.extend(b"data");
+            wav.extend(bytes.to_le_bytes());
+            for _ in 0..bytes / 2 {
+                wav.extend((-16384i16).to_le_bytes());
+            }
+            let mut file = fs::File::create_new(&path).unwrap();
+            std::io::Write::write_all(&mut file, &wav).unwrap();
+            drop(file);
+            let decoded = decode_wav(&path);
+            fs::remove_file(path).unwrap();
+            if frames == 0 {
+                assert!(decoded.is_err());
+            } else {
+                let pcm = decoded.unwrap();
+                assert_eq!(pcm.len(), if channels == 1 { 48001 } else { 16000 });
+                assert!((pcm[500] + 0.5).abs() < 0.001);
+                if channels == 1 {
+                    assert_eq!(pcm.last(), Some(&-0.5));
+                }
+            }
+        }
+    }
+}
