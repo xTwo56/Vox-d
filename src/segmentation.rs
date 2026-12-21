@@ -94,6 +94,17 @@ pub enum Termination {
     MaxDuration,
     Discontinuity,
     Reset,
+    EndOfStream,
+    Shutdown,
+    CaptureFailure,
+}
+
+/// The caller's reason for ending a capture session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureEnd {
+    EndOfStream,
+    Shutdown,
+    Failure,
 }
 
 #[derive(Debug)]
@@ -159,6 +170,8 @@ pub struct Segmenter {
     continuing: bool,
     silent_frames: usize,
     last: Option<Position>,
+    rejected: u64,
+    interrupted: u64,
 }
 
 impl Default for Segmenter {
@@ -176,6 +189,8 @@ impl Segmenter {
             continuing: false,
             silent_frames: 0,
             last: None,
+            rejected: 0,
+            interrupted: 0,
         }
     }
 
@@ -183,6 +198,32 @@ impl Segmenter {
     /// but there is no new segment to borrow yet.
     pub fn active(&self) -> Option<&Segment> {
         self.active.as_ref()
+    }
+
+    /// Duration buffered for the current segment or a possible continuation.
+    pub fn active_duration(&self) -> Duration {
+        self.active().map_or_else(
+            || {
+                if self.continuing {
+                    FRAME * self.history.len() as u32
+                } else {
+                    Duration::ZERO
+                }
+            },
+            Segment::duration,
+        )
+    }
+
+    /// Confirmed activations below the minimum and pending candidates
+    /// discarded at a continuity or lifecycle boundary.
+    pub fn rejected(&self) -> u64 {
+        self.rejected
+    }
+
+    /// Confirmed segments closed by a discontinuity, reset or capture failure,
+    /// including segments rejected by the minimum speech filter.
+    pub fn interrupted(&self) -> u64 {
+        self.interrupted
     }
 
     pub fn state(&self) -> State {
@@ -208,8 +249,20 @@ impl Segmenter {
         self.finish(Termination::Reset)
     }
 
+    /// Consume pending audio at most once and clear all continuity history.
+    /// A subsequent push starts a new independent stream.
+    #[must_use]
+    pub fn end_capture(&mut self, reason: CaptureEnd) -> Option<CompletedSegment> {
+        self.finish(match reason {
+            CaptureEnd::EndOfStream => Termination::EndOfStream,
+            CaptureEnd::Shutdown => Termination::Shutdown,
+            CaptureEnd::Failure => Termination::CaptureFailure,
+        })
+    }
+
     /// A break closes the previous stream before processing the new frame.
     /// Within a stream, endpoint silence takes precedence over a duration cut.
+    /// The owned result is delivered synchronously. There is no output queue.
     #[must_use]
     pub fn push(&mut self, frame: ClassifiedChunk) -> Option<CompletedSegment> {
         let interrupted = if frame.chunk.discontinuity
@@ -256,9 +309,21 @@ impl Segmenter {
     }
 
     fn finish(&mut self, reason: Termination) -> Option<CompletedSegment> {
+        if self.state() == State::Candidate {
+            self.rejected += 1;
+        }
+        if self.active.is_some()
+            && matches!(
+                reason,
+                Termination::Discontinuity | Termination::Reset | Termination::CaptureFailure
+            )
+        {
+            self.interrupted += 1;
+        }
         self.continuing = false;
         let result = self.active.take().and_then(|mut segment| {
             let eligible = segment.continuation || segment.speech_frames >= self.config.minimum;
+            self.rejected += u64::from(!eligible);
             self.continuing = reason == Termination::MaxDuration && eligible;
 
             // Only unreturned silence may become pre-roll. A duration cut

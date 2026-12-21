@@ -15,6 +15,7 @@ use std::{
 use voxd::{
     chunk::CHUNK_SAMPLES,
     pipeline::{self, AudioPipeline, Delivery},
+    segmentation::{CaptureEnd, CompletedSegment, Config, Segmenter, Termination},
     vad::{Detector, Sensitivity},
 };
 
@@ -52,7 +53,7 @@ fn execute(
     heartbeat: &SyncSender<()>,
 ) -> Result<(), String> {
     let options = Options::parse(args)?;
-    let sensitivity = if command == "capture" {
+    let (sensitivity, segmentation) = if command == "capture" {
         let mode = std::env::var_os("VOXD_VAD_MODE");
         let sensitivity = match mode {
             None => Sensitivity::default(),
@@ -62,10 +63,11 @@ fn execute(
                 .and_then(|mode| Sensitivity::try_from(mode).ok())
                 .ok_or("VOXD_VAD_MODE must be 0, 1, 2, or 3")?,
         };
+        let segmentation = config::segmentation(|key| std::env::var_os(key))?;
         ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())?;
-        sensitivity
+        (sensitivity, segmentation)
     } else {
-        Sensitivity::default()
+        (Sensitivity::default(), Config::default())
     };
     gst::init().map_err(|e| format!("GStreamer initialization failed: {e}"))?;
     if gst::version() < (1, 28, 0, 0) {
@@ -112,6 +114,7 @@ fn execute(
         &mic.id,
         heartbeat,
         sensitivity,
+        segmentation,
     )
 }
 
@@ -223,107 +226,143 @@ fn capture(
     id: &str,
     heartbeat: &SyncSender<()>,
     sensitivity: Sensitivity,
+    segmentation: Config,
 ) -> Result<(), String> {
     let _ = heartbeat.try_send(());
     let start = Instant::now();
     let mut detector = Detector::new(sensitivity);
     let mut vad_stats = (std::env::var_os("VOXD_VAD_STATS").as_deref() == Some(OsStr::new("1")))
         .then(VadStats::default);
-    stream.start()?;
+    let mut segmenter = Segmenter::new(segmentation);
+    let mut segment_stats = (std::env::var_os("VOXD_SEGMENT_STATS").as_deref()
+        == Some(OsStr::new("1")))
+    .then(SegmentStats::default);
     let mut last = start;
     let mut report = start;
     let mut shutdown = None;
     let mut last_pts = None;
     let mut levels = (std::env::var_os("VOXD_AUDIO_LEVELS").as_deref() == Some(OsStr::new("1")))
         .then(AudioLevels::default);
-    loop {
-        if STOP.load(Ordering::Relaxed) && shutdown.is_none() {
-            shutdown = Some(Instant::now());
-            stream.finish()?;
-        }
-        if shutdown.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
-            return Err("EOS drain timed out".into());
-        }
-        for msg in devices.iter().take(64) {
-            if let gst::MessageView::DeviceRemoved(m) = msg.view() {
-                let removed = m.device();
-                if removed.has_classes("Audio/Source")
-                    && removed.property::<String>("internal-name") == id
-                {
-                    return Err(format!("microphone disconnected: pulse:{id}"));
-                }
+    let result = (|| -> Result<CaptureEnd, String> {
+        stream.start()?;
+        loop {
+            if STOP.load(Ordering::Relaxed) && shutdown.is_none() {
+                shutdown = Some(Instant::now());
+                stream.finish()?;
             }
-        }
-        match stream.poll()? {
-            Delivery::Audio(chunk) => {
-                let classified = detector.classify(chunk)?;
-                if let Some(stats) = &mut vad_stats {
-                    if classified.speech {
-                        stats.speech += 1;
-                    } else {
-                        stats.non_speech += 1;
+            if shutdown.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
+                return Err("EOS drain timed out".into());
+            }
+            for msg in devices.iter().take(64) {
+                if let gst::MessageView::DeviceRemoved(m) = msg.view() {
+                    let removed = m.device();
+                    if removed.has_classes("Audio/Source")
+                        && removed.property::<String>("internal-name") == id
+                    {
+                        return Err(format!("microphone disconnected: pulse:{id}"));
                     }
                 }
-                let chunk = classified.chunk;
-                last = Instant::now();
-                last_pts = chunk.pts;
-                if let Some(levels) = &mut levels {
-                    levels.observe(&chunk.samples);
-                }
-                if chunk.sequence == 0 {
-                    let caps = stream.source_caps().ok_or("no negotiated source caps")?;
-                    check_route(source, id)?;
-                    let buffer = source.property::<i64>("actual-buffer-time");
-                    let period = source.property::<i64>("actual-latency-time");
-                    writeln!(
-                        io::stdout(),
-                        "Negotiated source: {caps}\nVerified downstream: {}\n\
+            }
+            match stream.poll()? {
+                Delivery::Audio(chunk) => {
+                    let classified = detector.classify(chunk)?;
+                    if let Some(stats) = &mut vad_stats {
+                        if classified.speech {
+                            stats.speech += 1;
+                        } else {
+                            stats.non_speech += 1;
+                        }
+                    }
+                    let chunk = &classified.chunk;
+                    last = Instant::now();
+                    last_pts = chunk.pts;
+                    if let Some(levels) = &mut levels {
+                        levels.observe(&chunk.samples);
+                    }
+                    if chunk.sequence == 0 {
+                        let caps = stream.source_caps().ok_or("no negotiated source caps")?;
+                        check_route(source, id)?;
+                        let buffer = source.property::<i64>("actual-buffer-time");
+                        let period = source.property::<i64>("actual-latency-time");
+                        writeln!(
+                            io::stdout(),
+                            "Negotiated source: {caps}\nVerified downstream: {}\n\
                          startup_ms={} source_buffer_us={buffer} source_period_us={period}",
-                        pipeline::canonical(),
-                        start.elapsed().as_millis()
-                    )
-                    .map_err(|e| e.to_string())?;
+                            pipeline::canonical(),
+                            start.elapsed().as_millis()
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    if let Some(completed) = segmenter.push(classified) {
+                        if let Some(stats) = &mut segment_stats {
+                            stats.observe(completed);
+                        }
+                    }
                 }
+                Delivery::End => {
+                    return Ok(if shutdown.is_some() {
+                        CaptureEnd::Shutdown
+                    } else {
+                        CaptureEnd::EndOfStream
+                    });
+                }
+                Delivery::Pending if last.elapsed() > Duration::from_secs(5) => {
+                    return Err("no complete audio for five seconds".into());
+                }
+                Delivery::Pending => (),
             }
-            Delivery::End if shutdown.is_some() => break,
-            Delivery::End => return Err("microphone source ended unexpectedly".into()),
-            Delivery::Pending if last.elapsed() > Duration::from_secs(5) => {
-                return Err("no complete audio for five seconds".into());
-            }
-            Delivery::Pending => (),
-        }
-        if report.elapsed() >= Duration::from_secs(1) {
-            check_route(source, id)?;
-            writeln!(
-                io::stdout(),
-                "{}",
-                stats(
+            if report.elapsed() >= Duration::from_secs(1) {
+                check_route(source, id)?;
+                let mut line = stats(
                     &stream,
                     "Capture",
                     last_pts,
                     levels.as_mut().map(std::mem::take),
                     vad_stats.as_mut().map(std::mem::take),
-                )
-            )
-            .map_err(|e| e.to_string())?;
-            let _ = heartbeat.try_send(());
-            report = Instant::now();
+                );
+                if let Some(stats) = &segment_stats {
+                    stats.append(&mut line, &segmenter);
+                }
+                writeln!(io::stdout(), "{line}").map_err(|e| e.to_string())?;
+                let _ = heartbeat.try_send(());
+                report = Instant::now();
+            }
+        }
+    })();
+    let reason = result.as_ref().copied().unwrap_or(CaptureEnd::Failure);
+    if let Some(completed) = segmenter.end_capture(reason) {
+        if let Some(stats) = &mut segment_stats {
+            stats.observe(completed);
         }
     }
-    let totals = stats(
+
+    let mut totals = stats(
         &stream,
         "Final",
         last_pts,
         levels.as_mut().map(std::mem::take),
         vad_stats,
     );
-    stream.stop()?;
-    writeln!(
-        io::stdout(),
-        "{totals}\nshutdown_ms={}",
-        shutdown.unwrap_or_else(Instant::now).elapsed().as_millis()
-    )
-    .map_err(|e| e.to_string())
+    if let Some(stats) = &segment_stats {
+        stats.append(&mut totals, &segmenter);
+    }
+    let shutdown_started = shutdown.unwrap_or_else(Instant::now);
+    let stopped = stream.stop();
+    let reported = if result.is_ok() || segment_stats.is_some() {
+        writeln!(
+            io::stdout(),
+            "{totals}\nshutdown_ms={}",
+            shutdown_started.elapsed().as_millis()
+        )
+        .map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    };
+    let end = result?;
+    if end == CaptureEnd::EndOfStream {
+        return Err("microphone source ended unexpectedly".into());
+    }
+    stopped.and(reported)
 }
 
 fn check_route(source: &gst::Element, id: &str) -> Result<(), String> {
@@ -365,6 +404,71 @@ impl AudioLevels {
 struct VadStats {
     speech: u64,
     non_speech: u64,
+}
+
+#[derive(Default)]
+struct SegmentStats {
+    emitted: u64,
+    split: u64,
+    latest: Option<SegmentMetadata>,
+}
+
+struct SegmentMetadata {
+    reason: Termination,
+    start: Duration,
+    end: Duration,
+    duration: Duration,
+    start_pts: Option<Duration>,
+    frames: usize,
+    speech_frames: usize,
+    continuation: bool,
+}
+
+impl SegmentStats {
+    fn observe(&mut self, completed: CompletedSegment) {
+        let CompletedSegment { segment, reason } = completed;
+        self.emitted += 1;
+        self.split += u64::from(reason == Termination::MaxDuration);
+        self.latest = Some(SegmentMetadata {
+            reason,
+            start: segment.start(),
+            end: segment.end(),
+            duration: segment.duration(),
+            start_pts: segment.frames()[0].chunk.pts,
+            frames: segment.frames().len(),
+            speech_frames: segment.speech_frames(),
+            continuation: segment.is_continuation(),
+        });
+    }
+
+    fn append(&self, line: &mut String, segmenter: &Segmenter) {
+        use std::fmt::Write as _;
+        let _ = write!(
+            line,
+            " segments_emitted={} segments_rejected={} segments_split={} segments_interrupted={} segment_active_ms={}",
+            self.emitted,
+            segmenter.rejected(),
+            self.split,
+            segmenter.interrupted(),
+            segmenter.active_duration().as_millis(),
+        );
+        if let Some(last) = &self.latest {
+            let _ = write!(
+                line,
+                " segment_last_reason={:?} segment_last_start_ms={} segment_last_end_ms={} \
+                 segment_last_duration_ms={} segment_last_start_pts={:?} segment_last_frames={} \
+                 segment_last_speech_frames={} segment_last_continuation={}",
+                last.reason,
+                last.start.as_millis(),
+                last.end.as_millis(),
+                last.duration.as_millis(),
+                last.start_pts,
+                last.frames,
+                last.speech_frames,
+                last.continuation,
+            );
+        }
+    }
 }
 
 fn stats(

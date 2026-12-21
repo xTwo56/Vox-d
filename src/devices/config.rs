@@ -1,7 +1,36 @@
 use std::{
     ffi::OsString,
     num::{NonZeroU16, NonZeroU32},
+    time::Duration,
 };
+use voxd::segmentation::Config;
+
+pub(super) fn segmentation(
+    mut lookup: impl FnMut(&str) -> Option<OsString>,
+) -> Result<Config, String> {
+    let mut setting = |key, default| match lookup(key) {
+        None => Ok(default),
+        Some(value) => value
+            .to_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| format!("{key} must be a non-negative whole number")),
+    };
+    let ms = Duration::from_millis;
+    let pre_roll = ms(setting("VOXD_SEGMENT_PRE_ROLL_MS", 300)?);
+    let window = ms(setting("VOXD_SEGMENT_ONSET_WINDOW_MS", 100)?);
+    let votes = usize::try_from(setting("VOXD_SEGMENT_ONSET_VOTES", 3)?)
+        .map_err(|_| "VOXD_SEGMENT_ONSET_VOTES exceeds the supported range")?;
+    Config::new(
+        pre_roll,
+        window,
+        votes,
+        ms(setting("VOXD_SEGMENT_MAX_MS", 30_000)?),
+        ms(setting("VOXD_SEGMENT_SILENCE_MS", 600)?),
+        ms(setting("VOXD_SEGMENT_MIN_SPEECH_MS", 200)?),
+        ms(setting("VOXD_SEGMENT_PADDING_MS", 200)?),
+    )
+    .map_err(|err| format!("invalid VOXD_SEGMENT_* configuration: {err}"))
+}
 
 #[derive(Default)]
 pub(super) struct Overrides {
@@ -97,5 +126,23 @@ impl Overrides {
             caps = caps.field("format", format);
         }
         Ok(caps.build())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segmentation_settings_validate_overrides_before_capture() {
+        assert!(segmentation(|_| None).is_ok());
+        assert!(segmentation(|key| (key == "VOXD_SEGMENT_MAX_MS").then(|| "2000".into())).is_ok());
+
+        let invalid = segmentation(|key| (key == "VOXD_SEGMENT_ONSET_VOTES").then(|| "-1".into()));
+        assert!(matches!(invalid, Err(message) if message.contains("VOXD_SEGMENT_ONSET_VOTES")));
+
+        let misaligned =
+            segmentation(|key| (key == "VOXD_SEGMENT_SILENCE_MS").then(|| "601".into()));
+        assert!(matches!(misaligned, Err(message) if message.contains("multiples of 20 ms")));
     }
 }

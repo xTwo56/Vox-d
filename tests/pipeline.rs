@@ -386,3 +386,65 @@ fn gstreamer_delivers_every_speech_fixture_chunk_to_vad() {
     }
     assert!(speech > 0);
 }
+
+#[test]
+fn recorded_speech_drains_through_vad_and_finalises_at_eos() {
+    use voxd::{
+        segmentation::{CaptureEnd, Segmenter, Termination},
+        vad::{Detector, Sensitivity},
+    };
+
+    setup();
+    let (source, mut stream) = app(&canonical());
+    stream.sink().set_leaky_type(gst_app::AppLeakyType::None);
+    let fixture = include_bytes!("fixtures/jfk-speech.s16le");
+    send(
+        &source,
+        fixture.to_vec(),
+        16_000,
+        0,
+        (fixture.len() / 2) as u64,
+        false,
+    );
+    source.end_of_stream().unwrap();
+
+    let mut detector = Detector::new(Sensitivity::default());
+    let mut segmenter = Segmenter::default();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut emitted = 0;
+    let mut last_end = Duration::ZERO;
+    let mut consume = |done: voxd::segmentation::CompletedSegment| {
+        assert!(done.segment.start() >= last_end);
+        last_end = done.segment.end();
+        for frame in done.segment.frames() {
+            let offset = frame.chunk.start_sample as usize * 2;
+            let bytes = frame
+                .chunk
+                .samples
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes());
+            assert!(bytes.eq(fixture[offset..offset + 640].iter().copied()));
+        }
+        emitted += 1;
+    };
+    loop {
+        assert!(Instant::now() < deadline, "timed out waiting for EOS");
+        match stream.poll().unwrap() {
+            Delivery::Audio(chunk) => {
+                if let Some(done) = segmenter.push(detector.classify(chunk).unwrap()) {
+                    consume(done);
+                }
+            }
+            Delivery::Pending => (),
+            Delivery::End => break,
+        }
+    }
+    let tail = segmenter.end_capture(CaptureEnd::EndOfStream).unwrap();
+    assert_eq!(tail.reason, Termination::EndOfStream);
+    consume(tail);
+    assert!(emitted > 0);
+    assert!(segmenter.end_capture(CaptureEnd::EndOfStream).is_none());
+    assert_eq!(stream.chunks() as usize, fixture.len() / 640);
+    assert_eq!(stream.sink().dropped(), 0);
+    stream.stop().unwrap();
+}
