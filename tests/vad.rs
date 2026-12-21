@@ -3,6 +3,7 @@
 use std::time::Duration;
 use voxd::{
     chunk::{AudioChunk, CHUNK_SAMPLES},
+    segmentation::Segmenter,
     vad::{Detector, Sensitivity},
 };
 
@@ -88,4 +89,32 @@ fn preserves_hangover_then_resets_at_stream_boundaries() {
     for input in speech_chunks() {
         assert_eq!(detector.classify(input.clone()), fresh.classify(input));
     }
+}
+
+#[test]
+fn recorded_speech_confirms_onset_from_webrtc_decisions() {
+    let mut detector = Detector::new(Sensitivity::default());
+    let mut segmenter = Segmenter::default();
+    for input in speech_chunks() {
+        let classified = detector.classify(input).unwrap();
+        assert!(segmenter.push(classified).is_none());
+        if let Some(segment) = segmenter.active() {
+            let first = segment.frames()[0].chunk.sequence as usize;
+            for (frame, original) in segment.frames().iter().zip(speech_chunks().skip(first)) {
+                assert_eq!(frame.chunk, original);
+            }
+            assert!(
+                segment
+                    .frames()
+                    .iter()
+                    .rev()
+                    .take(5)
+                    .filter(|f| f.speech)
+                    .count()
+                    >= 3
+            );
+            return;
+        }
+    }
+    panic!("no confirmed onset in speech fixture");
 }
