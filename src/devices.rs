@@ -13,6 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 use voxd::{
+    asr::{
+        self,
+        worker::{Capacity, Live, Worker},
+    },
     chunk::CHUNK_SAMPLES,
     pipeline::{self, AudioPipeline, Delivery},
     segmentation::{CaptureEnd, CompletedSegment, Config, Segmenter, Termination},
@@ -24,6 +28,36 @@ static STOP: AtomicBool = AtomicBool::new(false);
 // A state transition, a native server call or a full diagnostic pipe can
 // block the CLI thread. Keep the last-resort deadline independent of it.
 pub fn run(command: &OsStr, args: impl Iterator<Item = OsString>) -> ExitCode {
+    super::report_result(Options::parse(args).and_then(|options| run_audio(command, options, None)))
+}
+
+pub fn listen(
+    args: impl Iterator<Item = OsString>,
+    path: std::path::PathBuf,
+    config: asr::Config,
+) -> Result<(), String> {
+    let options = Options::parse(args)?;
+    ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())?;
+    let worker = Worker::start(path, config, Capacity::default())
+        .map_err(|e| format!("ASR startup failed: {e:?}"))?;
+    if STOP.load(Ordering::Relaxed) {
+        return worker
+            .shutdown(drop)
+            .map_err(|e| format!("ASR shutdown: {e:?}"));
+    }
+    writeln!(io::stderr(), "ASR ready").map_err(|e| e.to_string())?;
+    worker.listen(
+        |live| run_audio(OsStr::new("listen"), options, Some(live)),
+        io::stdout(),
+        |message| {
+            let _ = writeln!(io::stderr(), "{message}");
+        },
+    )
+}
+
+// Scope the capture watchdog to audio I/O. Model loading and draining can
+// legitimately take longer than the capture stall and shutdown deadlines.
+fn run_audio(command: &OsStr, options: Options, live: Option<&mut Live<'_>>) -> Result<(), String> {
     let (heartbeat, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut last = Instant::now();
@@ -44,16 +78,16 @@ pub fn run(command: &OsStr, args: impl Iterator<Item = OsString>) -> ExitCode {
             }
         }
     });
-    super::report_result(execute(command, args, &heartbeat))
+    execute(command, options, &heartbeat, live)
 }
 
 fn execute(
     command: &OsStr,
-    args: impl Iterator<Item = OsString>,
+    options: Options,
     heartbeat: &SyncSender<()>,
+    live: Option<&mut Live<'_>>,
 ) -> Result<(), String> {
-    let options = Options::parse(args)?;
-    let (sensitivity, segmentation) = if command == "capture" {
+    let (sensitivity, segmentation) = if command == "capture" || live.is_some() {
         let mode = std::env::var_os("VOXD_VAD_MODE");
         let sensitivity = match mode {
             None => Sensitivity::default(),
@@ -64,7 +98,10 @@ fn execute(
                 .ok_or("VOXD_VAD_MODE must be 0, 1, 2, or 3")?,
         };
         let segmentation = config::segmentation(|key| std::env::var_os(key))?;
-        ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())?;
+        if live.is_none() {
+            ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))
+                .map_err(|e| e.to_string())?;
+        }
         (sensitivity, segmentation)
     } else {
         (Sensitivity::default(), Config::default())
@@ -92,8 +129,13 @@ fn execute(
     source.set_property("buffer-time", 40_000i64);
     source.set_property("latency-time", 10_000i64);
     let stream = AudioPipeline::new(source.clone(), &requested)?;
+    let diagnostics: &mut dyn Write = if live.is_some() {
+        &mut io::stderr()
+    } else {
+        &mut io::stdout()
+    };
     writeln!(
-        io::stdout(),
+        diagnostics,
         "Selected input: {} (pulse:{})\nRequested source: {requested}\nCanonical downstream: {}",
         mic.name,
         mic.id,
@@ -113,8 +155,8 @@ fn execute(
         &devices.0.bus(),
         &mic.id,
         heartbeat,
-        sensitivity,
-        segmentation,
+        (sensitivity, segmentation),
+        Session { live, diagnostics },
     )
 }
 
@@ -219,14 +261,35 @@ fn list(inputs: &[Microphone]) -> io::Result<()> {
     Ok(())
 }
 
+struct Session<'a, 'b> {
+    live: Option<&'a mut Live<'b>>,
+    diagnostics: &'a mut dyn Write,
+}
+
+impl Session<'_, '_> {
+    fn complete(
+        &mut self,
+        completed: CompletedSegment,
+        stats: &mut Option<SegmentStats>,
+    ) -> Result<(), String> {
+        if let Some(stats) = stats {
+            stats.observe(&completed);
+        }
+        if let Some(live) = &mut self.live {
+            live.submit(completed)?;
+        }
+        Ok(())
+    }
+}
+
 fn capture(
     mut stream: AudioPipeline,
     source: &gst::Element,
     devices: &gst::Bus,
     id: &str,
     heartbeat: &SyncSender<()>,
-    sensitivity: Sensitivity,
-    segmentation: Config,
+    (sensitivity, segmentation): (Sensitivity, Config),
+    mut session: Session<'_, '_>,
 ) -> Result<(), String> {
     let _ = heartbeat.try_send(());
     let start = Instant::now();
@@ -246,6 +309,9 @@ fn capture(
     let result = (|| -> Result<CaptureEnd, String> {
         stream.start()?;
         loop {
+            if let Some(live) = &session.live {
+                live.check()?;
+            }
             if STOP.load(Ordering::Relaxed) && shutdown.is_none() {
                 shutdown = Some(Instant::now());
                 stream.finish()?;
@@ -285,7 +351,7 @@ fn capture(
                         let buffer = source.property::<i64>("actual-buffer-time");
                         let period = source.property::<i64>("actual-latency-time");
                         writeln!(
-                            io::stdout(),
+                            session.diagnostics,
                             "Negotiated source: {caps}\nVerified downstream: {}\n\
                          startup_ms={} source_buffer_us={buffer} source_period_us={period}",
                             pipeline::canonical(),
@@ -293,10 +359,8 @@ fn capture(
                         )
                         .map_err(|e| e.to_string())?;
                     }
-                    if let Some(completed) = segmenter.push(classified)
-                        && let Some(stats) = &mut segment_stats
-                    {
-                        stats.observe(completed);
+                    if let Some(completed) = segmenter.push(classified) {
+                        session.complete(completed, &mut segment_stats)?;
                     }
                 }
                 Delivery::End => {
@@ -323,18 +387,17 @@ fn capture(
                 if let Some(stats) = &segment_stats {
                     stats.append(&mut line, &segmenter);
                 }
-                writeln!(io::stdout(), "{line}").map_err(|e| e.to_string())?;
+                writeln!(session.diagnostics, "{line}").map_err(|e| e.to_string())?;
                 let _ = heartbeat.try_send(());
                 report = Instant::now();
             }
         }
     })();
     let reason = result.as_ref().copied().unwrap_or(CaptureEnd::Failure);
-    if let Some(completed) = segmenter.end_capture(reason)
-        && let Some(stats) = &mut segment_stats
-    {
-        stats.observe(completed);
-    }
+    let flushed = segmenter
+        .end_capture(reason)
+        .map(|completed| session.complete(completed, &mut segment_stats))
+        .transpose();
 
     let mut totals = stats(
         &stream,
@@ -350,7 +413,7 @@ fn capture(
     let stopped = stream.stop();
     let reported = if result.is_ok() || segment_stats.is_some() {
         writeln!(
-            io::stdout(),
+            session.diagnostics,
             "{totals}\nshutdown_ms={}",
             shutdown_started.elapsed().as_millis()
         )
@@ -359,6 +422,7 @@ fn capture(
         Ok(())
     };
     let end = result?;
+    flushed?;
     if end == CaptureEnd::EndOfStream {
         return Err("microphone source ended unexpectedly".into());
     }
@@ -425,8 +489,9 @@ struct SegmentMetadata {
 }
 
 impl SegmentStats {
-    fn observe(&mut self, completed: CompletedSegment) {
+    fn observe(&mut self, completed: &CompletedSegment) {
         let CompletedSegment { segment, reason } = completed;
+        let reason = *reason;
         self.emitted += 1;
         self.split += u64::from(reason == Termination::MaxDuration);
         self.latest = Some(SegmentMetadata {

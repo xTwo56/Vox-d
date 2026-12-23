@@ -13,7 +13,9 @@ fn help_matches_running_without_arguments() {
     assert!(help.status.success());
     assert!(default.status.success());
     let usage = String::from_utf8(help.stdout.clone()).expect("help is UTF-8");
-    assert!(usage.starts_with("Usage: voxd [--help | --version | devices | config | capture]\n"));
+    assert!(usage.starts_with(
+        "Usage: voxd [--help | --version | devices | config | capture | listen | transcribe]\n"
+    ));
     for option in ["--device", "--sample-rate", "--channels", "--sample-format"] {
         assert!(usage.contains(option));
     }
@@ -161,5 +163,49 @@ fn asr_overrides_validate_before_native_loading() {
             .output()
             .unwrap();
         assert!(String::from_utf8_lossy(&overridden.stderr).contains("checksum mismatch"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn listen_validates_audio_and_asr_before_opening_the_microphone() {
+    for (args, expected) in [
+        (vec![], "provide --model"),
+        (
+            vec!["--model", "Cargo.toml", "--channels", "0"],
+            "invalid channel count",
+        ),
+        (
+            vec!["--threads", "0", "--model", "Cargo.toml"],
+            "thread count",
+        ),
+        (
+            vec![
+                "--device",
+                "pulse:absent",
+                "--language",
+                "en",
+                "--model",
+                "Cargo.toml",
+                "--translate",
+            ],
+            "checksum mismatch",
+        ),
+        (vec!["file.wav"], "unexpected listen argument"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
+            .env_remove("VOXD_ASR_MODEL")
+            .env_remove("VOXD_ASR_LANGUAGE")
+            .env_remove("VOXD_ASR_THREADS")
+            .env_remove("VOXD_ASR_TRANSLATE")
+            .arg("listen")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!stderr.contains("ASR ready"));
     }
 }

@@ -3,15 +3,19 @@ use std::{env, ffi::OsStr, process::ExitCode};
 #[cfg(target_os = "linux")]
 mod devices;
 
-const USAGE: &str = "Usage: voxd [--help | --version | devices | config | capture]
+const USAGE: &str =
+    "Usage: voxd [--help | --version | devices | config | capture | listen | transcribe]
        voxd <config|capture> [--device <id>] [--sample-rate <hz>] [--channels <count>]
                    [--sample-format <format>]
 
+       voxd listen [--device <id>] [--sample-rate <hz>] [--channels <count>]
+                   [--sample-format <format>] [--model <ggml-file>]
+                   [--language <auto|code>] [--threads <count>] [--translate]
        voxd transcribe [--model <ggml-file>] [--language <auto|code>]
                        [--threads <count>] [--translate] <audio.wav>
        VOXD_ASR_MODEL supplies the default model path.
 
-Press Ctrl+C to stop capture.
+Press Ctrl+C to stop capture and drain accepted transcripts.
 Use device IDs from `voxd devices`.
 Sample formats: i16, i24, i32, u8, f32 (Pulse source caps).";
 
@@ -24,8 +28,8 @@ fn main() -> ExitCode {
     };
 
     #[cfg(target_os = "linux")]
-    if option == "transcribe" {
-        return report_result(transcribe(args));
+    if option == "transcribe" || option == "listen" {
+        return report_result(recognize(args, option == "listen"));
     }
     if option != "config" && option != "capture" {
         if option != "--help" && option != "--version" && option != "devices" {
@@ -64,7 +68,10 @@ fn unexpected_argument(arg: &OsStr) -> ExitCode {
 }
 
 #[cfg(target_os = "linux")]
-fn transcribe(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String> {
+fn recognize(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+    listen: bool,
+) -> Result<(), String> {
     use std::{io::Write, path::PathBuf};
     use voxd::asr::{Config, Recognizer};
     let mut model = None;
@@ -72,6 +79,7 @@ fn transcribe(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
     let mut threads = None;
     let mut translate = false;
     let mut input = None;
+    let mut audio = Vec::new();
     while let Some(arg) = args.next() {
         let slot = match arg.to_str() {
             Some("--model") => &mut model,
@@ -81,6 +89,15 @@ fn transcribe(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
                 translate = true;
                 continue;
             }
+            Some("--device" | "--channels" | "--sample-rate" | "--sample-format") if listen => {
+                let value = args
+                    .next()
+                    .filter(|v| !v.as_encoded_bytes().starts_with(b"--"))
+                    .ok_or_else(|| format!("{arg:?} requires a value"))?;
+                audio.extend([arg, value]);
+                continue;
+            }
+            _ if listen => return Err(format!("unexpected listen argument {arg:?}")),
             _ if !arg.as_encoded_bytes().starts_with(b"-") && input.is_none() => {
                 input = Some(PathBuf::from(arg));
                 continue;
@@ -102,7 +119,9 @@ fn transcribe(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
                 })?,
         );
     }
-    let input = input.ok_or("transcribe requires a local WAV file")?;
+    if !listen && input.is_none() {
+        return Err("transcribe requires a local WAV file".into());
+    }
     let path = model
         .or_else(|| env::var_os("VOXD_ASR_MODEL"))
         .filter(|p| !p.is_empty())
@@ -131,6 +150,9 @@ fn transcribe(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         threads,
         translate,
     )?;
+    let Some(input) = input else {
+        return devices::listen(audio.into_iter(), path.into(), config);
+    };
     let engine = Recognizer::load_with_config(path.as_ref(), config)?;
     let result = engine.transcribe_file(&input)?;
     writeln!(

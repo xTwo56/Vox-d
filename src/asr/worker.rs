@@ -1,6 +1,8 @@
 //! One model per worker. Only owned requests and results cross the channels.
+mod live;
 use super::{Config, Recognizer, Transcript};
 use crate::segmentation::Segment;
+pub use live::Live;
 use std::{
     path::PathBuf,
     sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
@@ -148,6 +150,10 @@ impl Worker {
         for response in self.results() {
             consume(response);
         }
+        self.join()
+    }
+
+    fn join(&mut self) -> Result<(), WorkerError> {
         self.thread
             .take()
             .unwrap()
