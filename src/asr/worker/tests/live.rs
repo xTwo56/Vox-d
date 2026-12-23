@@ -210,5 +210,262 @@ fn output_failure_still_drains_accepted_work() {
         )
         .unwrap_err();
     assert!(error.contains("transcript output"));
-    assert!(!error.contains("of 2 accepted"));
+    assert!(error.contains("undelivered=2"), "{error}");
+}
+
+fn stats() -> Drain {
+    Drain {
+        stats: true,
+        ..Drain::default()
+    }
+}
+
+#[test]
+fn repeated_close_during_inference_drains_once_and_counts_rejections() {
+    let (entered, running) = sync_channel(0);
+    let (resume, wait) = sync_channel(0);
+    let worker = Worker::spawn(
+        Capacity {
+            requests: 1,
+            results: 1,
+        },
+        move || {
+            Ok(move |s: &Segment| {
+                if s.start().is_zero() {
+                    entered.send(()).unwrap();
+                    wait.recv().unwrap();
+                    return Err("invalid audio".into());
+                }
+                Ok(transcript(s))
+            })
+        },
+    )
+    .unwrap();
+    let (log, logs) = channel();
+    let mut output = Vec::new();
+    worker
+        .listen_with(
+            stats(),
+            |live| {
+                live.submit(done(0))?;
+                running.recv().unwrap();
+                live.submit(done(1))?;
+                live.submit(done(2))?;
+                live.close();
+                live.close();
+                assert!(live.submit(done(3)).unwrap_err().contains("disconnected"));
+                resume.send(()).unwrap();
+                Ok(())
+            },
+            &mut output,
+            |msg| log.send(msg.to_owned()).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "[id=2 start_ms=200 end_ms=400] 1\n"
+    );
+    let summary = logs.try_iter().last().unwrap();
+    assert!(summary.contains("submitted=2 completed=1 rejected=2 failed=1 cancelled=0 undelivered=0 queue_high_watermark=1"), "{summary}");
+    assert!(summary.contains("queue_wait_us=") && summary.contains("queue_wait_max_us="));
+}
+
+#[test]
+fn deadline_cancels_inference_and_skips_queued_work() {
+    let (entered, running) = sync_channel(0);
+    let (timeout, expired) = sync_channel(1);
+    let worker = Worker::spawn_with_progress(Capacity::default(), move |progress| {
+        Ok(move |s: &Segment| {
+            assert!(
+                s.start().is_zero(),
+                "queued inference ran after cancellation"
+            );
+            entered.send(()).unwrap();
+            expired.recv().unwrap();
+            assert!(progress.cancel.load(Relaxed));
+            Err("aborted".into())
+        })
+    })
+    .unwrap();
+    let (log, logs) = channel();
+    let mut output = Vec::new();
+    let failure = worker
+        .listen_with(
+            Drain {
+                timeout: Duration::ZERO,
+                stats: true,
+            },
+            |live| {
+                live.submit(done(0))?;
+                running.recv().unwrap();
+                live.submit(done(1))
+            },
+            &mut output,
+            |msg| {
+                if msg.contains("deadline expired") {
+                    timeout.send(()).unwrap();
+                }
+                log.send(msg.to_owned()).unwrap();
+            },
+        )
+        .unwrap_err();
+    assert!(failure.contains("deadline expired"));
+    assert!(output.is_empty());
+    assert!(
+        logs.try_iter()
+            .last()
+            .unwrap()
+            .contains("submitted=2 completed=0 rejected=0 failed=0 cancelled=2 undelivered=0")
+    );
+}
+
+struct SlowWriter {
+    entered: Option<SyncSender<()>>,
+    wait: Receiver<()>,
+}
+
+impl Write for SlowWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(entered) = self.entered.take() {
+            entered.send(()).unwrap();
+            self.wait.recv().unwrap();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn slow_output_resumes_and_drains_both_full_channels() {
+    full_channels(false);
+}
+
+#[test]
+fn expiry_releases_full_result_queue_even_while_output_is_blocked() {
+    full_channels(true);
+}
+
+fn full_channels(expire: bool) {
+    let (entered, writing) = sync_channel(0);
+    let (resume, wait) = sync_channel(1);
+    let (called, calls) = channel();
+    let calls = std::sync::Mutex::new(calls);
+    let worker = Worker::spawn(
+        Capacity {
+            requests: 1,
+            results: 1,
+        },
+        move || {
+            Ok(move |s: &Segment| {
+                called.send(s.start()).unwrap();
+                Ok(transcript(s))
+            })
+        },
+    )
+    .unwrap();
+    let (log, logs) = channel();
+    let result = worker.listen_with(
+        if expire {
+            Drain {
+                timeout: Duration::ZERO,
+                stats: true,
+            }
+        } else {
+            stats()
+        },
+        |live| {
+            live.submit(done(0))?;
+            writing.recv().unwrap();
+            calls.lock().unwrap().recv().unwrap();
+            for id in [1, 2] {
+                live.submit(done(id))?;
+                calls.lock().unwrap().recv().unwrap();
+            }
+            // First response is flushing, second fills the result queue,
+            // third cannot be delivered and the fourth fills input.
+            live.submit(done(3))?;
+            live.submit(done(4))?;
+            if !expire {
+                resume.send(()).unwrap();
+            }
+            Ok(())
+        },
+        SlowWriter {
+            entered: Some(entered),
+            wait,
+        },
+        |msg| {
+            if msg.contains("deadline expired") {
+                // The inference closure must have dropped its sender
+                // before the blocked writer is allowed to return.
+                assert!(calls.lock().unwrap().recv().is_err());
+                resume.send(()).unwrap();
+            }
+            log.send(msg.to_owned()).unwrap();
+        },
+    );
+    let summary = logs.try_iter().last().unwrap();
+    if expire {
+        assert!(result.unwrap_err().contains("deadline expired"));
+        assert!(summary.contains("submitted=4 completed=3 rejected=1 failed=0 cancelled=1 undelivered=2 queue_high_watermark=1"), "{summary}");
+    } else {
+        result.unwrap();
+        assert!(summary.contains("submitted=4 completed=4 rejected=1 failed=0 cancelled=0 undelivered=0 queue_high_watermark=1"), "{summary}");
+    }
+}
+
+#[test]
+fn consumer_panic_disconnects_delivery_and_accounts_for_finished_result() {
+    let worker =
+        Worker::spawn(Capacity::default(), || Ok(|s: &Segment| Ok(transcript(s)))).unwrap();
+    let error = worker
+        .listen(
+            |live| live.submit(done(0)),
+            io::sink(),
+            |msg| {
+                assert!(!msg.contains("inference="), "consumer panic");
+            },
+        )
+        .unwrap_err();
+    assert!(
+        error.contains("consumer panicked") && error.contains("undelivered=1"),
+        "{error}"
+    );
+}
+
+#[test]
+fn worker_panic_counts_failed_request_and_cancelled_backlog() {
+    let (entered, running) = sync_channel(0);
+    let (resume, wait) = sync_channel(0);
+    let worker = Worker::spawn(Capacity::default(), move || {
+        Ok(move |_: &Segment| {
+            entered.send(()).unwrap();
+            wait.recv().unwrap();
+            panic!("mock crash");
+        })
+    })
+    .unwrap();
+    let (log, logs) = channel();
+    let failure = worker
+        .listen_with(
+            stats(),
+            |live| {
+                live.submit(done(0))?;
+                running.recv().unwrap();
+                live.submit(done(1))?;
+                resume.send(()).unwrap();
+                Ok(())
+            },
+            io::sink(),
+            |msg| log.send(msg.to_owned()).unwrap(),
+        )
+        .unwrap_err();
+    assert!(failure.contains("Panicked"));
+    let summary = logs.try_iter().last().unwrap();
+    assert!(
+        summary.contains("submitted=2 completed=0 rejected=0 failed=1 cancelled=1 undelivered=0"),
+        "{summary}"
+    );
 }

@@ -8,7 +8,10 @@ use std::{
     fs,
     io::Read,
     path::Path,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
@@ -143,6 +146,14 @@ impl Recognizer {
     }
 
     pub fn transcribe_segment(&self, segment: &Segment) -> Result<Transcript, String> {
+        self.segment_with_cancel(segment, None)
+    }
+
+    fn segment_with_cancel(
+        &self,
+        segment: &Segment,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Transcript, String> {
         let frames = segment.frames();
         let mut samples = vec![0.0; frames.len() * CHUNK_SAMPLES];
         for (frame, output) in frames.iter().zip(samples.chunks_exact_mut(CHUNK_SAMPLES)) {
@@ -153,11 +164,12 @@ impl Recognizer {
             &samples,
             segment.start(),
             frames.first().and_then(|f| f.chunk.pts),
+            cancel,
         )
     }
 
     pub fn transcribe_file(&self, path: &Path) -> Result<Transcript, String> {
-        self.recognize(&decode_wav(path)?, Duration::ZERO, None)
+        self.recognize(&decode_wav(path)?, Duration::ZERO, None, None)
     }
 
     fn recognize(
@@ -165,6 +177,7 @@ impl Recognizer {
         samples: &[f32],
         start: Duration,
         start_pts: Option<Duration>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Transcript, String> {
         validate_length(samples.len())?;
         let mut state = self
@@ -173,7 +186,23 @@ impl Recognizer {
             .map_err(|e| format!("create Whisper state: {e}"))?;
         // full consumes its parameters. Keep all mutable decoding state local
         // so both success and error paths release it before the next request.
-        let params = self.params.clone();
+        let mut params = self.params.clone();
+        if let Some(flag) = cancel {
+            // whisper-rs 0.16's closure setter leaks boxed callback data and
+            // casts a boxed trait object to the closure type. Use the native
+            // ABI directly with a borrowed flag instead.
+            unsafe extern "C" fn abort(data: *mut std::ffi::c_void) -> bool {
+                // SAFETY: the only registration below passes a live AtomicBool.
+                unsafe { &*data.cast::<AtomicBool>() }.load(Ordering::Relaxed)
+            }
+            // SAFETY: these parameters belong solely to this synchronous CPU
+            // call. The borrowed flag outlives full() and its local state.
+            // The callback only reads the atomic and cannot unwind.
+            unsafe {
+                params.set_abort_callback_user_data(std::ptr::from_ref(flag).cast_mut().cast());
+                params.set_abort_callback(Some(abort));
+            }
+        }
         let before = Instant::now();
         state
             .full(params, samples)

@@ -2,12 +2,17 @@
 mod live;
 use super::{Config, Recognizer, Transcript};
 use crate::segmentation::Segment;
-pub use live::Live;
+pub use live::{Drain, Live};
 use std::{
+    cell::Cell,
     path::PathBuf,
     sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Positive queue lengths, excluding the single request or response in flight.
@@ -56,10 +61,29 @@ pub enum WorkerError {
     Panicked,
 }
 
+struct Queued {
+    request: Request,
+    submitted: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Progress {
+    cancel: AtomicBool,
+    started: AtomicU64,
+    completed: AtomicU64,
+    failed: AtomicU64,
+    wait_us: AtomicU64,
+    max_wait_us: AtomicU64,
+}
+
 /// Sole owner of the channel endpoints and join handle. Use shutdown for
 /// lossless completion. Dropping the handle abandons delivery and joins.
 pub struct Worker {
-    requests: Option<SyncSender<Request>>,
+    requests: Option<SyncSender<Queued>>,
+    capacity: u16,
+    used: Cell<bool>,
+    progress: Arc<Progress>,
+    wake: SyncSender<()>,
     results: Option<Receiver<Response>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -67,28 +91,40 @@ pub struct Worker {
 impl Worker {
     /// Wait until the worker has loaded its model. Failed starts are joined.
     pub fn start(model: PathBuf, config: Config, capacity: Capacity) -> Result<Self, WorkerError> {
-        Self::spawn(capacity, move || {
+        Self::spawn_with_progress(capacity, move |progress| {
             let model = Recognizer::load_with_config(&model, config)?;
-            Ok(move |segment: &Segment| model.transcribe_segment(segment))
+            Ok(move |segment: &Segment| model.segment_with_cancel(segment, Some(&progress.cancel)))
         })
     }
 
     // Only the factory crosses threads. The backend can be entirely thread-local.
+    #[cfg(test)]
     fn spawn<F, B>(capacity: Capacity, load: F) -> Result<Self, WorkerError>
     where
         F: FnOnce() -> Result<B, String> + Send + 'static,
         B: FnMut(&Segment) -> Result<Transcript, String>,
     {
+        Self::spawn_with_progress(capacity, |_| load())
+    }
+
+    fn spawn_with_progress<F, B>(capacity: Capacity, load: F) -> Result<Self, WorkerError>
+    where
+        F: FnOnce(Arc<Progress>) -> Result<B, String> + Send + 'static,
+        B: FnMut(&Segment) -> Result<Transcript, String>,
+    {
         if capacity.requests == 0 || capacity.results == 0 {
             return Err(WorkerError::InvalidCapacity);
         }
-        let (requests, incoming) = sync_channel::<Request>(capacity.requests.into());
+        let (requests, incoming) = sync_channel::<Queued>(capacity.requests.into());
         let (outgoing, results) = sync_channel(capacity.results.into());
+        let progress = Arc::new(Progress::default());
+        let state = progress.clone();
+        let (wake, resumed) = sync_channel(1);
         let (ready, started) = sync_channel(0);
         let thread = thread::Builder::new()
             .name("voxd-asr".into())
             .spawn(move || {
-                let mut infer = match load() {
+                let mut infer = match load(state.clone()) {
                     Ok(infer) => infer,
                     Err(message) => {
                         let _ = ready.send(Err(WorkerError::Initialization(message)));
@@ -98,7 +134,20 @@ impl Worker {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                for Request { id, segment } in incoming {
+                for Queued {
+                    request: Request { id, segment },
+                    submitted,
+                } in incoming
+                {
+                    if state.cancel.load(Relaxed) {
+                        break;
+                    }
+                    if let Some(start) = submitted {
+                        state.started.fetch_add(1, Relaxed);
+                        let wait = start.elapsed().as_micros() as u64;
+                        state.wait_us.fetch_add(wait, Relaxed);
+                        state.max_wait_us.fetch_max(wait, Relaxed);
+                    }
                     let result = infer(&segment).map_err(|message| RequestError {
                         message,
                         start: segment.start(),
@@ -106,9 +155,17 @@ impl Worker {
                         start_pts: segment.frames()[0].chunk.pts,
                     });
                     drop(segment);
-                    // Apply backpressure before taking another segment. Dropping
-                    // the receiver releases a blocked send during abandonment.
-                    if outgoing.send(Response { id, result }).is_err() {
+                    if result.is_ok() {
+                        state.completed.fetch_add(1, Relaxed);
+                    } else if !state.cancel.load(Relaxed) {
+                        state.failed.fetch_add(1, Relaxed);
+                    }
+                    let response = Response { id, result };
+                    if submitted.is_none() {
+                        if outgoing.send(response).is_err() {
+                            break;
+                        }
+                    } else if !deliver(&outgoing, response, &state.cancel, &resumed) {
                         break;
                     }
                 }
@@ -120,6 +177,10 @@ impl Worker {
         }
         Ok(Self {
             requests: Some(requests),
+            capacity: capacity.requests,
+            used: Cell::new(false),
+            progress,
+            wake,
             results: Some(results),
             thread: Some(thread),
         })
@@ -127,10 +188,29 @@ impl Worker {
 
     /// Ok means accepted. Both Full and Disconnected return the original request.
     pub fn try_submit(&self, request: Request) -> Result<(), TrySendError<Request>> {
-        match &self.requests {
-            Some(tx) => tx.try_send(request),
-            None => Err(TrySendError::Disconnected(request)),
-        }
+        self.submit(request, None)?;
+        self.used.set(true);
+        Ok(())
+    }
+
+    fn submit(
+        &self,
+        request: Request,
+        submitted: Option<Instant>,
+    ) -> Result<(), TrySendError<Request>> {
+        let Some(tx) = &self.requests else {
+            return Err(TrySendError::Disconnected(request));
+        };
+        tx.try_send(Queued { request, submitted })
+            .map_err(|e| match e {
+                TrySendError::Full(q) => TrySendError::Full(q.request),
+                TrySendError::Disconnected(q) => TrySendError::Disconnected(q.request),
+            })
+    }
+
+    fn cancel(&self) {
+        self.progress.cancel.store(true, Relaxed);
+        let _ = self.wake.try_send(());
     }
 
     /// Borrow the sole receiver for recv, try_recv or iteration after close.
@@ -167,11 +247,34 @@ impl Drop for Worker {
         // Neither endpoint can outlive us. Wake both recv and send before join,
         // including if a shutdown callback unwinds.
         self.close();
+        self.cancel();
         self.results.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
+}
+
+// A live consumer signals after each dequeue. One pending signal suffices:
+// retry the same response only when space may have opened or cancellation
+// was requested. No polling and no extra audio or result queue.
+fn deliver(
+    tx: &SyncSender<Response>,
+    mut response: Response,
+    cancel: &AtomicBool,
+    resumed: &Receiver<()>,
+) -> bool {
+    while !cancel.load(Relaxed) {
+        match tx.try_send(response) {
+            Ok(()) => return true,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(pending)) => response = pending,
+        }
+        if resumed.recv().is_err() {
+            return false;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

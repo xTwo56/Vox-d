@@ -3,7 +3,26 @@ use std::{
     num::{NonZeroU16, NonZeroU32},
     time::Duration,
 };
-use voxd::segmentation::Config;
+use voxd::{asr::worker::Drain, segmentation::Config};
+
+pub(super) fn drain(mut lookup: impl FnMut(&str) -> Option<OsString>) -> Result<Drain, String> {
+    let mut drain = Drain::default();
+    if let Some(value) = lookup("VOXD_ASR_DRAIN_MS") {
+        let ms = value
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or("VOXD_ASR_DRAIN_MS must be a non-negative 32-bit millisecond count")?;
+        drain.timeout = Duration::from_millis(ms.into());
+    }
+    if let Some(value) = lookup("VOXD_ASR_STATS") {
+        drain.stats = match value.to_str() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => return Err("VOXD_ASR_STATS must be 0 or 1".into()),
+        };
+    }
+    Ok(drain)
+}
 
 pub(super) fn segmentation(
     mut lookup: impl FnMut(&str) -> Option<OsString>,
@@ -132,6 +151,28 @@ impl Overrides {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drain_settings() {
+        let defaults = drain(|_| None).unwrap();
+        assert_eq!(defaults.timeout, Duration::from_secs(10));
+        assert!(!defaults.stats);
+        let enabled =
+            drain(|key| Some(if key == "VOXD_ASR_STATS" { "1" } else { "125" }.into())).unwrap();
+        assert_eq!(enabled.timeout, Duration::from_millis(125));
+        assert!(enabled.stats);
+        for (name, value) in [
+            ("VOXD_ASR_DRAIN_MS", "-1"),
+            ("VOXD_ASR_DRAIN_MS", "4294967296"),
+            ("VOXD_ASR_STATS", "yes"),
+        ] {
+            assert!(
+                drain(|key| (key == name).then(|| value.into()))
+                    .unwrap_err()
+                    .contains(name)
+            );
+        }
+    }
 
     #[test]
     fn segmentation_settings_validate_overrides_before_capture() {

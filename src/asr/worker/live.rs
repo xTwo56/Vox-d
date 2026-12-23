@@ -1,21 +1,38 @@
 //! Concurrent delivery for a single capture session.
-use super::{Request, Response, Worker};
+use super::{Progress, Request, Response, Worker};
 use crate::segmentation::CompletedSegment;
 use std::{
     io::Write,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::TrySendError,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
     },
     thread,
+    time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Debug)]
+pub struct Drain {
+    pub timeout: Duration,
+    pub stats: bool,
+}
+
+impl Default for Drain {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(10),
+            stats: false,
+        }
+    }
+}
+
 pub struct Live<'a> {
-    worker: &'a Worker,
+    worker: &'a mut Worker,
     stopped: &'a dyn Fn() -> bool,
     diagnostic: &'a (dyn Fn(&str) + Sync),
-    next_id: u64,
     accepted: u64,
+    rejected: u64,
+    peak: u64,
 }
 
 impl Live<'_> {
@@ -36,8 +53,7 @@ impl Live<'_> {
 
     /// Assign IDs even to rejected segments so gaps are visible.
     pub fn submit(&mut self, done: CompletedSegment) -> Result<(), String> {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.accepted + self.rejected + 1;
         let CompletedSegment { segment, reason } = done;
         let metadata = format!(
             "id={id} reason={reason:?} start_ms={} end_ms={} start_pts={:?} frames={} speech_frames={} continuation={}",
@@ -48,13 +64,25 @@ impl Live<'_> {
             segment.speech_frames(),
             segment.is_continuation()
         );
-        let status = match self.worker.try_submit(Request { id, segment }) {
+        let started = self.worker.progress.started.load(Relaxed);
+        let status = match self
+            .worker
+            .submit(Request { id, segment }, Some(Instant::now()))
+        {
             Ok(()) => {
                 self.accepted += 1;
+                self.peak = self
+                    .peak
+                    .max((self.accepted - started).min(self.worker.capacity.into()));
                 "accepted"
             }
-            Err(TrySendError::Full(_)) => "rejected: ASR queue full",
+            Err(TrySendError::Full(_)) => {
+                self.rejected += 1;
+                self.peak = self.worker.capacity.into();
+                "rejected: ASR queue full"
+            }
             Err(TrySendError::Disconnected(_)) => {
+                self.rejected += 1;
                 (self.diagnostic)(&format!("{metadata} rejected: ASR worker disconnected"));
                 return Err("ASR worker disconnected".into());
             }
@@ -62,56 +90,123 @@ impl Live<'_> {
         (self.diagnostic)(&format!("{metadata} {status}"));
         Ok(())
     }
+
+    /// Stop submission once capture has flushed. Repeated calls are harmless.
+    pub fn close(&mut self) {
+        self.worker.close();
+    }
+}
+
+#[derive(Default)]
+struct Delivery {
+    output_failed: AtomicBool,
+    written: AtomicU64,
+    reported_errors: AtomicU64,
 }
 
 impl Worker {
-    /// Use a freshly started worker. Run capture on the calling thread. A scoped consumer drains results
-    /// throughout capture. Closing submission lets both threads finish.
     pub fn listen(
         self,
         capture: impl FnOnce(&mut Live<'_>) -> Result<(), String>,
         output: impl Write + Send,
         diagnostic: impl Fn(&str) + Sync,
     ) -> Result<(), String> {
-        let stopped = AtomicBool::new(false);
+        self.listen_with(Drain::default(), capture, output, diagnostic)
+    }
+
+    /// Use a freshly started worker. Capture runs on the caller. The deadline
+    /// starts after capture returns and covers inference and result delivery.
+    pub fn listen_with(
+        self,
+        drain: Drain,
+        capture: impl FnOnce(&mut Live<'_>) -> Result<(), String>,
+        output: impl Write + Send,
+        diagnostic: impl Fn(&str) + Sync,
+    ) -> Result<(), String> {
+        let delivery = Delivery::default();
         thread::scope(|scope| {
-            // Keep this owner inside the scope so unwinding capture also
-            // closes input before the implicit scoped join.
             let mut worker = self;
             if worker.requests.is_none() {
                 return Err("ASR input already closed".into());
             }
+            if worker.used.get() {
+                return Err("live capture requires a fresh worker".into());
+            }
             let results = worker.results.take().unwrap();
-            let stopped = &stopped;
+            let delivery = &delivery;
             let diagnostic = &diagnostic;
+            let wake = worker.wake.clone();
+            let state = worker.progress.clone();
+            let (finished, done) = sync_channel(1);
             let consumer = thread::Builder::new()
                 .name("voxd-results".into())
-                .spawn_scoped(scope, move || consume(results, output, diagnostic, stopped))
+                .spawn_scoped(scope, move || {
+                    let error = consume(results, output, diagnostic, delivery, &state, &wake);
+                    let _ = finished.send(());
+                    error
+                })
                 .map_err(|e| format!("start result consumer: {e}"))?;
             let mut live = Live {
-                worker: &worker,
-                stopped: &|| stopped.load(Ordering::Relaxed) || consumer.is_finished(),
+                worker: &mut worker,
+                stopped: &|| delivery.output_failed.load(Relaxed) || consumer.is_finished(),
                 diagnostic,
-                next_id: 1,
                 accepted: 0,
+                rejected: 0,
+                peak: 0,
             };
             let captured = capture(&mut live);
-            let accepted = live.accepted;
-            worker.close();
-            let (received, output_error) = consumer.join().map_err(|_| "ASR consumer panicked")?;
+            live.close();
+            let (accepted, rejected, peak) = (live.accepted, live.rejected, live.peak);
             let mut errors = Vec::new();
             if let Err(e) = captured {
                 errors.push(e);
             }
-            if let Err(e) = worker.join() {
-                errors.push(format!("ASR worker failed: {e:?}"));
+            if let Err(reason) = done.recv_timeout(drain.timeout) {
+                worker.cancel();
+                if reason == RecvTimeoutError::Timeout {
+                    let message = format!("ASR drain deadline expired after {:?}", drain.timeout);
+                    diagnostic(&message);
+                    errors.push(message);
+                }
             }
-            if let Some(e) = output_error {
-                errors.push(e);
+
+            // Always join both, even if the consumer panicked or output failed.
+            match consumer.join() {
+                Err(_) => errors.push("ASR consumer panicked".into()),
+                Ok(Some(e)) => errors.push(e),
+                Ok(None) => (),
             }
-            if received != accepted {
+            let failed_worker = worker.join().is_err();
+            let p = &worker.progress;
+            let completed = p.completed.load(Relaxed);
+            let failed = p.failed.load(Relaxed);
+            let started = p.started.load(Relaxed);
+            let fatal = if failed_worker {
+                started - completed - failed
+            } else {
+                0
+            };
+            let cancelled = accepted - completed - failed - fatal;
+            let undelivered = completed + failed
+                - delivery.written.load(Relaxed)
+                - delivery.reported_errors.load(Relaxed);
+            if failed_worker {
                 errors.push(format!(
-                    "ASR delivered {received} of {accepted} accepted requests"
+                    "ASR worker failed: Panicked, {} of {accepted} accepted requests finished",
+                    completed + failed
+                ));
+            }
+            if cancelled + undelivered > 0 {
+                errors.push(format!(
+                    "ASR cancelled={cancelled} undelivered={undelivered}"
+                ));
+            }
+            if drain.stats {
+                diagnostic(&format!(
+                    "ASR submitted={accepted} completed={completed} rejected={rejected} failed={} cancelled={cancelled} undelivered={undelivered} queue_high_watermark={peak} queue_wait_us={} queue_wait_max_us={}",
+                    failed + fatal,
+                    p.wait_us.load(Relaxed),
+                    p.max_wait_us.load(Relaxed)
                 ));
             }
             if errors.is_empty() {
@@ -124,22 +219,26 @@ impl Worker {
 }
 
 fn consume(
-    results: std::sync::mpsc::Receiver<Response>,
+    results: Receiver<Response>,
     mut output: impl Write,
     diagnostic: &dyn Fn(&str),
-    stopped: &AtomicBool,
-) -> (u64, Option<String>) {
-    let mut count = 0;
+    delivery: &Delivery,
+    progress: &Progress,
+    wake: &SyncSender<()>,
+) -> Option<String> {
     let mut output_error = None;
     for Response { id, result } in results {
-        count += 1;
+        let _ = wake.try_send(());
+        if progress.cancel.load(Relaxed) {
+            break;
+        }
         match result {
             Ok(t) => {
                 diagnostic(&format!(
                     "id={id} inference={:?} start_pts={:?}",
                     t.inference, t.start_pts
                 ));
-                if output_error.is_none() {
+                if output_error.is_none() && !progress.cancel.load(Relaxed) {
                     let written = writeln!(
                         output,
                         "[id={id} start_ms={} end_ms={}] {}",
@@ -148,19 +247,27 @@ fn consume(
                         t.text
                     )
                     .and_then(|_| output.flush());
-                    if let Err(e) = written {
-                        stopped.store(true, Ordering::Relaxed);
-                        output_error = Some(format!("transcript output: {e}"));
+                    match written {
+                        Ok(()) => {
+                            delivery.written.fetch_add(1, Relaxed);
+                        }
+                        Err(e) => {
+                            delivery.output_failed.store(true, Relaxed);
+                            output_error = Some(format!("transcript output: {e}"));
+                        }
                     }
                 }
             }
-            Err(e) => diagnostic(&format!(
-                "id={id} inference failed start_ms={} end_ms={}: {}",
-                e.start.as_millis(),
-                e.end.as_millis(),
-                e.message
-            )),
+            Err(e) => {
+                diagnostic(&format!(
+                    "id={id} inference failed start_ms={} end_ms={}: {}",
+                    e.start.as_millis(),
+                    e.end.as_millis(),
+                    e.message
+                ));
+                delivery.reported_errors.fetch_add(1, Relaxed);
+            }
         }
     }
-    (count, output_error)
+    output_error
 }

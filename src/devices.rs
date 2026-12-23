@@ -8,7 +8,7 @@ use std::{
     process::ExitCode,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, SyncSender},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -28,7 +28,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 // A state transition, a native server call or a full diagnostic pipe can
 // block the CLI thread. Keep the last-resort deadline independent of it.
 pub fn run(command: &OsStr, args: impl Iterator<Item = OsString>) -> ExitCode {
-    super::report_result(Options::parse(args).and_then(|options| run_audio(command, options, None)))
+    super::report_result(Options::parse(args).and_then(|options| run_audio(command, options)))
 }
 
 pub fn listen(
@@ -37,6 +37,7 @@ pub fn listen(
     config: asr::Config,
 ) -> Result<(), String> {
     let options = Options::parse(args)?;
+    let drain = config::drain(|key| std::env::var_os(key))?;
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())?;
     let worker = Worker::start(path, config, Capacity::default())
         .map_err(|e| format!("ASR startup failed: {e:?}"))?;
@@ -46,8 +47,11 @@ pub fn listen(
             .map_err(|e| format!("ASR shutdown: {e:?}"));
     }
     writeln!(io::stderr(), "ASR ready").map_err(|e| e.to_string())?;
-    worker.listen(
-        |live| run_audio(OsStr::new("listen"), options, Some(live)),
+    // The standalone capture watchdog exits the process on a stall. Live
+    // transcription must instead cancel cooperatively and join its threads.
+    worker.listen_with(
+        drain,
+        |live| execute(OsStr::new("listen"), options, &|| {}, Some(live)),
         io::stdout(),
         |message| {
             let _ = writeln!(io::stderr(), "{message}");
@@ -57,7 +61,7 @@ pub fn listen(
 
 // Scope the capture watchdog to audio I/O. Model loading and draining can
 // legitimately take longer than the capture stall and shutdown deadlines.
-fn run_audio(command: &OsStr, options: Options, live: Option<&mut Live<'_>>) -> Result<(), String> {
+fn run_audio(command: &OsStr, options: Options) -> Result<(), String> {
     let (heartbeat, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut last = Instant::now();
@@ -78,13 +82,20 @@ fn run_audio(command: &OsStr, options: Options, live: Option<&mut Live<'_>>) -> 
             }
         }
     });
-    execute(command, options, &heartbeat, live)
+    execute(
+        command,
+        options,
+        &|| {
+            let _ = heartbeat.try_send(());
+        },
+        None,
+    )
 }
 
 fn execute(
     command: &OsStr,
     options: Options,
-    heartbeat: &SyncSender<()>,
+    heartbeat: &dyn Fn(),
     live: Option<&mut Live<'_>>,
 ) -> Result<(), String> {
     let (sensitivity, segmentation) = if command == "capture" || live.is_some() {
@@ -287,11 +298,11 @@ fn capture(
     source: &gst::Element,
     devices: &gst::Bus,
     id: &str,
-    heartbeat: &SyncSender<()>,
+    heartbeat: &dyn Fn(),
     (sensitivity, segmentation): (Sensitivity, Config),
     mut session: Session<'_, '_>,
 ) -> Result<(), String> {
-    let _ = heartbeat.try_send(());
+    heartbeat();
     let start = Instant::now();
     let mut detector = Detector::new(sensitivity);
     let mut vad_stats = (std::env::var_os("VOXD_VAD_STATS").as_deref() == Some(OsStr::new("1")))
@@ -388,7 +399,7 @@ fn capture(
                     stats.append(&mut line, &segmenter);
                 }
                 writeln!(session.diagnostics, "{line}").map_err(|e| e.to_string())?;
-                let _ = heartbeat.try_send(());
+                heartbeat();
                 report = Instant::now();
             }
         }
