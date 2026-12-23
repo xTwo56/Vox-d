@@ -1,4 +1,6 @@
 //! Synchronous CPU recognition for one bounded, independent request at a time.
+pub mod worker;
+
 use crate::{SAMPLE_RATE, chunk::CHUNK_SAMPLES, pipeline, segmentation::Segment};
 use gst::{ClockTime, MessageView, glib, prelude::*};
 use gst_app::AppSink;
