@@ -21,6 +21,9 @@ const MAX_SAMPLES: usize = SAMPLE_RATE as usize * 300;
 #[derive(Debug)]
 pub struct Transcript {
     pub text: String,
+    /// Source language selected by Whisper, also when translating to English.
+    /// None for exact digital silence, which bypasses inference.
+    pub language: Option<&'static str>,
     /// Delivered sample timeline for a segment, zero-based for a WAV.
     pub start: Duration,
     pub end: Duration,
@@ -28,9 +31,24 @@ pub struct Transcript {
     pub inference: Duration,
 }
 
+impl Transcript {
+    /// A successful completion may have no printable transcript.
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+}
+
 // The original multilingual Tiny and Base vocabularies contain IDs 0..=98.
 // Newer Whisper models also have a Cantonese token (ID 99).
 const LANGUAGE_COUNT: usize = 99;
+
+fn model_language(id: i32) -> Option<&'static str> {
+    if (0..LANGUAGE_COUNT as i32).contains(&id) {
+        whisper_rs::get_lang_str(id)
+    } else {
+        None
+    }
+}
 
 /// Validated CPU decoding options. Defaults to automatic language selection,
 /// native thread count and transcription in the source language.
@@ -50,10 +68,14 @@ impl Config {
         let language = if language.eq_ignore_ascii_case("auto") {
             None
         } else {
-            let id = (0..LANGUAGE_COUNT).find(|&id| {
-                whisper_rs::get_lang_str(id as i32)
-                    .is_some_and(|code| code.eq_ignore_ascii_case(language))
-            }).ok_or_else(|| format!("unsupported ASR language {language:?}, use auto or a Tiny/Base language code"))?;
+            let id = (0..LANGUAGE_COUNT)
+                .find(|&id| {
+                    model_language(id as i32)
+                        .is_some_and(|code| code.eq_ignore_ascii_case(language))
+                })
+                .ok_or_else(|| {
+                    format!("unsupported ASR language {language:?}, use auto or a Tiny/Base language code")
+                })?;
             Some(id)
         };
         Ok(Self {
@@ -66,10 +88,10 @@ impl Config {
     fn params(self) -> FullParams<'static, 'static> {
         let template = || {
             let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-            params.set_language(
-                self.language
-                    .and_then(|id| whisper_rs::get_lang_str(id as i32)),
-            );
+            // A null language detects and transcribes. In this whisper.cpp
+            // version detect_language=true returns after detection alone.
+            params.set_language(self.language.and_then(|id| model_language(id as i32)));
+            params.set_detect_language(false);
             params
         };
         // whisper-rs 0.16 converts explicit language codes with CString::into_raw
@@ -86,6 +108,9 @@ impl Config {
         }
         params.set_translate(self.translate);
         params.set_no_context(true);
+        // Keep native no-speech and log-probability thresholds unchanged.
+        params.set_suppress_blank(true);
+        params.set_suppress_nst(true);
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -139,6 +164,13 @@ impl Recognizer {
         options.use_gpu(false);
         let context = WhisperContext::new_from_buffer_with_params(&bytes, options)
             .map_err(|e| format!("load model {path:?}: {e}"))?;
+        // Tiny/Base language tokens form a contiguous block immediately
+        // before the translation token. The runtime also knows newer codes.
+        if !context.is_multilingual()
+            || context.token_translate() - context.token_lang(0) != LANGUAGE_COUNT as i32
+        {
+            return Err("expected the multilingual Tiny/Base language vocabulary".into());
+        }
         Ok(Self {
             context,
             params: config.params(),
@@ -180,6 +212,20 @@ impl Recognizer {
         cancel: Option<&AtomicBool>,
     ) -> Result<Transcript, String> {
         validate_length(samples.len())?;
+        let mut transcript = Transcript {
+            text: String::new(),
+            language: None,
+            start,
+            end: start
+                + Duration::from_nanos(samples.len() as u64 * 1_000_000_000 / SAMPLE_RATE as u64),
+            start_pts,
+            inference: Duration::ZERO,
+        };
+        // Tiny can decode even all-zero PCM as speech. Only bypass exact
+        // digital silence. Every nonzero sample goes through native decoding.
+        if samples.iter().all(|&sample| sample == 0.0) {
+            return Ok(transcript);
+        }
         let mut state = self
             .context
             .create_state()
@@ -207,24 +253,27 @@ impl Recognizer {
         state
             .full(params, samples)
             .map_err(|e| format!("Whisper inference failed: {e}"))?;
-        let inference = before.elapsed();
-        let mut text = String::new();
-        for part in state.as_iter() {
-            text.push_str(
-                &part
-                    .to_str_lossy()
-                    .map_err(|e| format!("read transcript: {e}"))?,
-            );
-        }
-        Ok(Transcript {
-            text: text.trim().to_owned(),
-            start,
-            end: start
-                + Duration::from_nanos(samples.len() as u64 * 1_000_000_000 / SAMPLE_RATE as u64),
-            start_pts,
-            inference,
-        })
+        transcript.inference = before.elapsed();
+        let id = state.full_lang_id_from_state();
+        transcript.language =
+            Some(model_language(id).ok_or_else(|| {
+                format!("Whisper selected unsupported Tiny/Base language ID {id}")
+            })?);
+        transcript.text = transcript_text(state.as_iter().map(|part| part.to_bytes()))?;
+        Ok(transcript)
     }
+}
+
+// A code point can span native segment boundaries. Decode once per request,
+// retaining internal spacing and repeated words.
+fn transcript_text<'a>(
+    parts: impl Iterator<Item = Result<&'a [u8], whisper_rs::WhisperError>>,
+) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    for part in parts {
+        bytes.extend_from_slice(part.map_err(|e| format!("read transcript: {e}"))?);
+    }
+    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
 }
 
 fn validate_length(count: usize) -> Result<(), String> {
@@ -316,6 +365,34 @@ fn read_audio(pipeline: &gst::Pipeline, sink: &AppSink) -> Result<Vec<f32>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_language_defaults_and_vocabulary_match_tiny_and_base() {
+        let auto = Config::new("AuTo", None, false).unwrap();
+        assert_eq!(auto, Config::default());
+        assert!(auto.language.is_none());
+        assert!(!auto.translate);
+        for id in 0..LANGUAGE_COUNT {
+            let code = model_language(id as i32).unwrap();
+            let config = Config::new(&code.to_uppercase(), None, false).unwrap();
+            assert_eq!(config.language, Some(id));
+            assert!(!config.translate);
+        }
+        assert_eq!(model_language(-1), None);
+        assert_eq!(model_language(99), None);
+        assert!(Config::new("yue", None, true).is_err());
+    }
+
+    #[test]
+    fn text_is_assembled_independently_per_request_across_utf8_boundaries() {
+        let decode = |input: &str| transcript_text(input.as_bytes().chunks(1).map(Ok)).unwrap();
+        let phrase = "हाँ हाँ  yes yes! नमस्ते 🌍";
+        assert_eq!(decode(&format!("  {phrase}\n")), phrase);
+        assert_eq!(decode(""), "");
+        assert_eq!(decode("\t\u{2003} \n"), "");
+        assert_eq!(decode("दूसरा"), "दूसरा");
+        assert_eq!(decode(phrase), phrase);
+    }
 
     #[test]
     fn validates_model_languages_and_native_thread_range() {

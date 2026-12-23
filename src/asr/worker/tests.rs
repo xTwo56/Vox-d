@@ -30,6 +30,7 @@ fn request(id: u64) -> Request {
 
 fn transcript(segment: &Segment) -> Transcript {
     Transcript {
+        language: Some("en"),
         text: segment.onset().samples[0].to_string(),
         start: segment.start(),
         end: segment.end(),

@@ -469,3 +469,75 @@ fn worker_panic_counts_failed_request_and_cancelled_backlog() {
         "{summary}"
     );
 }
+
+#[test]
+fn empty_completions_leave_id_gaps_and_preserve_repeated_unicode_speech() {
+    let worker = Worker::spawn(Capacity::default(), || {
+        Ok(|segment: &Segment| {
+            let mut t = transcript(segment);
+            t.language = Some("hi");
+            t.text = match segment.onset().samples[0] {
+                0 => "",
+                2 => "\t \n\u{2003}",
+                _ => "हाँ हाँ  yes yes! नमस्ते 🌍",
+            }
+            .into();
+            Ok(t)
+        })
+    })
+    .unwrap();
+    let mut output = Vec::new();
+    let (log, logs) = channel();
+    worker
+        .listen_with(
+            stats(),
+            |live| {
+                for id in 0..4 {
+                    live.submit(done(id))?;
+                }
+                Ok(())
+            },
+            &mut output,
+            |msg| log.send(msg.to_owned()).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "[id=2 start_ms=200 end_ms=400] हाँ हाँ  yes yes! नमस्ते 🌍\n[id=4 start_ms=600 end_ms=800] हाँ हाँ  yes yes! नमस्ते 🌍\n"
+    );
+    let messages = logs.try_iter().collect::<Vec<_>>();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|s| s.contains("language=hi"))
+            .count(),
+        2
+    );
+    let summary = messages.last().unwrap();
+    assert!(
+        summary.contains("submitted=4 completed=4 rejected=0 failed=0 cancelled=0 undelivered=0"),
+        "{summary}"
+    );
+    assert!(summary.contains("empty=2"), "{summary}");
+}
+
+#[test]
+fn blank_result_never_reaches_a_closed_output_pipe() {
+    let worker = Worker::spawn(Capacity::default(), || {
+        Ok(|s: &Segment| {
+            let mut t = transcript(s);
+            t.text = " \t ".into();
+            Ok(t)
+        })
+    })
+    .unwrap();
+    let (write, lines) = channel();
+    drop(lines);
+    worker
+        .listen(
+            |live| live.submit(done(0)),
+            Lines(Vec::new(), write),
+            |msg| assert!(!msg.contains("empty=")),
+        )
+        .unwrap();
+}

@@ -157,11 +157,15 @@ fn recognize(
     let result = engine.transcribe_file(&input)?;
     writeln!(
         std::io::stderr(),
-        "source_start={:?} source_end={:?} inference={:?}",
+        "source_start={:?} source_end={:?} inference={:?} language={}",
         result.start,
         result.end,
-        result.inference
+        result.inference,
+        result.language.unwrap_or("none")
     )
     .map_err(|e| e.to_string())?;
-    writeln!(std::io::stdout(), "{}", result.text).map_err(|e| e.to_string())
+    if !result.is_empty() {
+        writeln!(std::io::stdout(), "{}", result.text).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }

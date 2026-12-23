@@ -71,6 +71,7 @@ struct Progress {
     cancel: AtomicBool,
     started: AtomicU64,
     completed: AtomicU64,
+    empty: AtomicU64,
     failed: AtomicU64,
     wait_us: AtomicU64,
     max_wait_us: AtomicU64,
@@ -155,8 +156,14 @@ impl Worker {
                         start_pts: segment.frames()[0].chunk.pts,
                     });
                     drop(segment);
-                    if result.is_ok() {
+                    if let Ok(transcript) = &result {
                         state.completed.fetch_add(1, Relaxed);
+                        // Standalone callers still receive a completion for every
+                        // request. Live delivery only queues printable events.
+                        if submitted.is_some() && transcript.is_empty() {
+                            state.empty.fetch_add(1, Relaxed);
+                            continue;
+                        }
                     } else if !state.cancel.load(Relaxed) {
                         state.failed.fetch_add(1, Relaxed);
                     }

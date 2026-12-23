@@ -180,6 +180,7 @@ impl Worker {
             let p = &worker.progress;
             let completed = p.completed.load(Relaxed);
             let failed = p.failed.load(Relaxed);
+            let empty = p.empty.load(Relaxed);
             let started = p.started.load(Relaxed);
             let fatal = if failed_worker {
                 started - completed - failed
@@ -188,6 +189,7 @@ impl Worker {
             };
             let cancelled = accepted - completed - failed - fatal;
             let undelivered = completed + failed
+                - empty
                 - delivery.written.load(Relaxed)
                 - delivery.reported_errors.load(Relaxed);
             if failed_worker {
@@ -203,7 +205,7 @@ impl Worker {
             }
             if drain.stats {
                 diagnostic(&format!(
-                    "ASR submitted={accepted} completed={completed} rejected={rejected} failed={} cancelled={cancelled} undelivered={undelivered} queue_high_watermark={peak} queue_wait_us={} queue_wait_max_us={}",
+                    "ASR submitted={accepted} completed={completed} rejected={rejected} failed={} cancelled={cancelled} undelivered={undelivered} queue_high_watermark={peak} queue_wait_us={} queue_wait_max_us={} empty={empty}",
                     failed + fatal,
                     p.wait_us.load(Relaxed),
                     p.max_wait_us.load(Relaxed)
@@ -235,8 +237,10 @@ fn consume(
         match result {
             Ok(t) => {
                 diagnostic(&format!(
-                    "id={id} inference={:?} start_pts={:?}",
-                    t.inference, t.start_pts
+                    "id={id} inference={:?} start_pts={:?} language={}",
+                    t.inference,
+                    t.start_pts,
+                    t.language.unwrap_or("none")
                 ));
                 if output_error.is_none() && !progress.cancel.load(Relaxed) {
                     let written = writeln!(
