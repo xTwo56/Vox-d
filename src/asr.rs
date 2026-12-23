@@ -6,6 +6,7 @@ use std::{
     fs,
     io::Read,
     path::Path,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
@@ -22,14 +23,87 @@ pub struct Transcript {
     pub inference: Duration,
 }
 
+// The original multilingual Tiny and Base vocabularies contain IDs 0..=98.
+// Newer Whisper models also have a Cantonese token (ID 99).
+const LANGUAGE_COUNT: usize = 99;
+
+/// Validated CPU decoding options. Defaults to automatic language selection,
+/// native thread count and transcription in the source language.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Config {
+    language: Option<usize>,
+    threads: Option<i32>,
+    translate: bool,
+}
+
+impl Config {
+    pub fn new(language: &str, threads: Option<i32>, translate: bool) -> Result<Self, String> {
+        // GGML_MAX_N_THREADS in the bundled ggml.h.
+        if threads.is_some_and(|n| !(1..=512).contains(&n)) {
+            return Err("ASR thread count must be between 1 and 512".into());
+        }
+        let language = if language.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            let id = (0..LANGUAGE_COUNT).find(|&id| {
+                whisper_rs::get_lang_str(id as i32)
+                    .is_some_and(|code| code.eq_ignore_ascii_case(language))
+            }).ok_or_else(|| format!("unsupported ASR language {language:?}, use auto or a Tiny/Base language code"))?;
+            Some(id)
+        };
+        Ok(Self {
+            language,
+            threads,
+            translate,
+        })
+    }
+
+    fn params(self) -> FullParams<'static, 'static> {
+        let template = || {
+            let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+            params.set_language(
+                self.language
+                    .and_then(|id| whisper_rs::get_lang_str(id as i32)),
+            );
+            params
+        };
+        // whisper-rs 0.16 converts explicit language codes with CString::into_raw
+        // and provides no release API. Intern each language once across loads.
+        // These templates contain no audio, context or mutable inference state.
+        static LANGUAGES: [OnceLock<FullParams<'static, 'static>>; LANGUAGE_COUNT] =
+            [const { OnceLock::new() }; LANGUAGE_COUNT];
+        let mut params = match self.language {
+            Some(id) => LANGUAGES[id].get_or_init(template).clone(),
+            None => template(),
+        };
+        if let Some(threads) = self.threads {
+            params.set_n_threads(threads);
+        }
+        params.set_translate(self.translate);
+        params.set_no_context(true);
+        params.set_print_special(false);
+        params.set_print_progress(false);
+        params.set_print_realtime(false);
+        params.set_print_timestamps(false);
+        params
+    }
+}
+
+/// Reuses one CPU model. Each request owns a fresh native state. Returned
+/// errors discard that state and the recognizer can accept the next request.
 pub struct Recognizer {
     context: WhisperContext,
+    params: FullParams<'static, 'static>,
 }
 
 impl Recognizer {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        Self::load_with_config(path, Config::default())
+    }
+
     /// Accept official multilingual Tiny and Base GGML files. Verify the same
     /// bytes passed to the native loader against whisper.cpp/models/README.md.
-    pub fn load(path: &Path) -> Result<Self, String> {
+    pub fn load_with_config(path: &Path, config: Config) -> Result<Self, String> {
         const MAX_BYTES: u64 = 150 * 1024 * 1024;
         let file = fs::File::open(path).map_err(|e| format!("open model {path:?}: {e}"))?;
         let meta = file.metadata().map_err(|e| e.to_string())?;
@@ -60,7 +134,10 @@ impl Recognizer {
         options.use_gpu(false);
         let context = WhisperContext::new_from_buffer_with_params(&bytes, options)
             .map_err(|e| format!("load model {path:?}: {e}"))?;
-        Ok(Self { context })
+        Ok(Self {
+            context,
+            params: config.params(),
+        })
     }
 
     pub fn transcribe_segment(&self, segment: &Segment) -> Result<Transcript, String> {
@@ -92,14 +169,9 @@ impl Recognizer {
             .context
             .create_state()
             .map_err(|e| format!("create Whisper state: {e}"))?;
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_language(None);
-        params.set_translate(false);
-        params.set_no_context(true);
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
+        // full consumes its parameters. Keep all mutable decoding state local
+        // so both success and error paths release it before the next request.
+        let params = self.params.clone();
         let before = Instant::now();
         state
             .full(params, samples)
@@ -213,6 +285,25 @@ fn read_audio(pipeline: &gst::Pipeline, sink: &AppSink) -> Result<Vec<f32>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_model_languages_and_native_thread_range() {
+        assert_eq!(Config::new("auto", None, false).unwrap(), Config::default());
+        for code in ["en", "hi", "FR", "haw"] {
+            let config = Config::new(code, Some(1), true).unwrap();
+            assert!(config.language.is_some());
+            assert!(config.translate);
+            assert_eq!(config.threads, Some(1));
+            let _ = config.params();
+        }
+        for code in ["", "en-US", "yue", "xx", "en\0"] {
+            assert!(Config::new(code, None, false).is_err());
+        }
+        for threads in [-1, 0, 513, i32::MAX] {
+            assert!(Config::new("auto", Some(threads), false).is_err());
+        }
+        assert!(Config::new("auto", Some(512), false).is_ok());
+    }
 
     #[test]
     fn rejects_empty_short_and_oversized_requests() {

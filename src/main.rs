@@ -7,7 +7,8 @@ const USAGE: &str = "Usage: voxd [--help | --version | devices | config | captur
        voxd <config|capture> [--device <id>] [--sample-rate <hz>] [--channels <count>]
                    [--sample-format <format>]
 
-       voxd transcribe [--model <ggml-file>] <audio.wav>
+       voxd transcribe [--model <ggml-file>] [--language <auto|code>]
+                       [--threads <count>] [--translate] <audio.wav>
        VOXD_ASR_MODEL supplies the default model path.
 
 Press Ctrl+C to stop capture.
@@ -65,23 +66,72 @@ fn unexpected_argument(arg: &OsStr) -> ExitCode {
 #[cfg(target_os = "linux")]
 fn transcribe(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String> {
     use std::{io::Write, path::PathBuf};
+    use voxd::asr::{Config, Recognizer};
     let mut model = None;
+    let mut language = None;
+    let mut threads = None;
+    let mut translate = false;
     let mut input = None;
     while let Some(arg) = args.next() {
-        if arg == "--model" && model.is_none() {
-            model = Some(args.next().ok_or("--model requires a path")?);
-        } else if arg.as_encoded_bytes().starts_with(b"-") || input.is_some() {
-            return Err(format!("unexpected transcribe argument {arg:?}"));
-        } else {
-            input = Some(PathBuf::from(arg));
+        let slot = match arg.to_str() {
+            Some("--model") => &mut model,
+            Some("--language") => &mut language,
+            Some("--threads") => &mut threads,
+            Some("--translate") if !translate => {
+                translate = true;
+                continue;
+            }
+            _ if !arg.as_encoded_bytes().starts_with(b"-") && input.is_none() => {
+                input = Some(PathBuf::from(arg));
+                continue;
+            }
+            _ => return Err(format!("unexpected transcribe argument {arg:?}")),
+        };
+        if slot.is_some() {
+            return Err(format!("duplicate option {arg:?}"));
         }
+        *slot = Some(
+            args.next()
+                .filter(|v| !v.as_encoded_bytes().starts_with(b"--") && !v.is_empty())
+                .ok_or_else(|| {
+                    if arg == "--model" {
+                        "--model requires a path".to_owned()
+                    } else {
+                        format!("{arg:?} requires a value")
+                    }
+                })?,
+        );
     }
     let input = input.ok_or("transcribe requires a local WAV file")?;
     let path = model
         .or_else(|| env::var_os("VOXD_ASR_MODEL"))
         .filter(|p| !p.is_empty())
         .ok_or("provide --model or set VOXD_ASR_MODEL")?;
-    let engine = voxd::asr::Recognizer::load(path.as_ref())?;
+    let language = language
+        .or_else(|| env::var_os("VOXD_ASR_LANGUAGE"))
+        .unwrap_or_else(|| "auto".into());
+    let threads = threads
+        .or_else(|| env::var_os("VOXD_ASR_THREADS"))
+        .map(|v| {
+            v.to_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or("ASR thread count must be an integer")
+        })
+        .transpose()?;
+    if !translate {
+        translate = match env::var_os("VOXD_ASR_TRANSLATE").as_deref() {
+            None => false,
+            Some(value) if value == "0" => false,
+            Some(value) if value == "1" => true,
+            _ => return Err("VOXD_ASR_TRANSLATE must be 0 or 1".into()),
+        };
+    }
+    let config = Config::new(
+        language.to_str().ok_or("ASR language must be UTF-8")?,
+        threads,
+        translate,
+    )?;
+    let engine = Recognizer::load_with_config(path.as_ref(), config)?;
     let result = engine.transcribe_file(&input)?;
     writeln!(
         std::io::stderr(),

@@ -136,3 +136,30 @@ fn transcribe_checks_arguments_and_model_before_inference() {
         assert!(String::from_utf8_lossy(&output.stderr).contains(error));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn asr_overrides_validate_before_native_loading() {
+    for (key, value, diagnostic) in [
+        ("VOXD_ASR_THREADS", "0", "thread count"),
+        ("VOXD_ASR_THREADS", "abc", "integer"),
+        ("VOXD_ASR_LANGUAGE", "invalid", "unsupported ASR language"),
+        ("VOXD_ASR_TRANSLATE", "yes", "0 or 1"),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_voxd"));
+        cmd.env_remove("VOXD_ASR_THREADS")
+            .env_remove("VOXD_ASR_LANGUAGE")
+            .env_remove("VOXD_ASR_TRANSLATE")
+            .env("VOXD_ASR_MODEL", "Cargo.toml")
+            .env(key, value)
+            .args(["transcribe", "sample.wav"]);
+        let failed = cmd.output().unwrap();
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains(diagnostic));
+        let overridden = cmd
+            .args(["--threads", "2", "--language", "en", "--translate"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&overridden.stderr).contains("checksum mismatch"));
+    }
+}
