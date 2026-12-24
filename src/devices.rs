@@ -1,57 +1,55 @@
-mod config;
-
-use config::Options;
+use crate::config::{Asr, Audio, InferenceWorker, Processing, Source, Watchdog};
 use gst::prelude::*;
 use std::{
-    ffi::{OsStr, OsString},
     io::{self, Write},
-    process::ExitCode,
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
 };
 use voxd::{
-    asr::{
-        self,
-        worker::{Capacity, Live, Worker},
-    },
+    asr::worker::{Live, Worker},
     chunk::CHUNK_SAMPLES,
     pipeline::{self, AudioPipeline, Delivery},
-    segmentation::{CaptureEnd, CompletedSegment, Config, Segmenter, Termination},
-    vad::{Detector, Sensitivity},
+    segmentation::{CaptureEnd, CompletedSegment, Segmenter, Termination},
+    vad::Detector,
 };
 
-static STOP: AtomicBool = AtomicBool::new(false);
-
-// A state transition, a native server call or a full diagnostic pipe can
-// block the CLI thread. Keep the last-resort deadline independent of it.
-pub fn run(command: &OsStr, args: impl Iterator<Item = OsString>) -> ExitCode {
-    super::report_result(Options::parse(args).and_then(|options| run_audio(command, options)))
+fn handle_interrupt(stop: &Arc<AtomicBool>) -> Result<(), String> {
+    let stop = Arc::clone(stop);
+    ctrlc::set_handler(move || stop.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())
 }
 
 pub fn listen(
-    args: impl Iterator<Item = OsString>,
-    path: std::path::PathBuf,
-    config: asr::Config,
+    source: Source,
+    asr: Asr,
+    settings: InferenceWorker,
+    resolve_processing: impl FnOnce() -> Result<Processing, String>,
 ) -> Result<(), String> {
-    let options = Options::parse(args)?;
-    let drain = config::drain(|key| std::env::var_os(key))?;
-    ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())?;
-    let worker = Worker::start(path, config, Capacity::default())
+    let stop = Arc::new(AtomicBool::new(false));
+    handle_interrupt(&stop)?;
+    let worker = Worker::start(asr.model, asr.decoding, settings.capacity)
         .map_err(|e| format!("ASR startup failed: {e:?}"))?;
-    if STOP.load(Ordering::Relaxed) {
+    if stop.load(Ordering::Relaxed) {
         return worker
             .shutdown(drop)
             .map_err(|e| format!("ASR shutdown: {e:?}"));
     }
     writeln!(io::stderr(), "ASR ready").map_err(|e| e.to_string())?;
-    // The standalone capture watchdog exits the process on a stall. Live
-    // transcription must instead cancel cooperatively and join its threads.
+    // Live transcription cancels cooperatively and joins its threads.
     worker.listen_with(
-        drain,
-        |live| execute(OsStr::new("listen"), options, &|| {}, Some(live)),
+        settings.drain,
+        |live| {
+            let processing = resolve_processing()?;
+            execute(
+                Audio::Capture(source, processing),
+                &stop,
+                &|| {},
+                Some(live),
+            )
+        },
         io::stdout(),
         |message| {
             let _ = writeln!(io::stderr(), "{message}");
@@ -59,32 +57,36 @@ pub fn listen(
     )
 }
 
-// Scope the capture watchdog to audio I/O. Model loading and draining can
-// legitimately take longer than the capture stall and shutdown deadlines.
-fn run_audio(command: &OsStr, options: Options) -> Result<(), String> {
+// Scope the watchdog to standalone audio I/O.
+pub fn run(audio: Audio, watchdog: Watchdog) -> Result<(), String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let watchdog_stop = Arc::clone(&stop);
     let (heartbeat, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut last = Instant::now();
         let mut stopping = None;
         loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            match rx.recv_timeout(watchdog.poll_interval) {
                 Ok(()) => last = Instant::now(),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
             }
-            if STOP.load(Ordering::Relaxed) {
+            if watchdog_stop.load(Ordering::Relaxed) {
                 stopping.get_or_insert_with(Instant::now);
             }
-            if last.elapsed() > Duration::from_secs(8)
-                || stopping.is_some_and(|t: Instant| t.elapsed() > Duration::from_secs(3))
+            if last.elapsed() > watchdog.stall_timeout
+                || stopping.is_some_and(|t: Instant| t.elapsed() > watchdog.shutdown_timeout)
             {
                 std::process::exit(124);
             }
         }
     });
+    if matches!(audio, Audio::Capture(..)) {
+        handle_interrupt(&stop)?;
+    }
     execute(
-        command,
-        options,
+        audio,
+        &stop,
         &|| {
             let _ = heartbeat.try_send(());
         },
@@ -93,39 +95,22 @@ fn run_audio(command: &OsStr, options: Options) -> Result<(), String> {
 }
 
 fn execute(
-    command: &OsStr,
-    options: Options,
+    audio: Audio,
+    stop: &AtomicBool,
     heartbeat: &dyn Fn(),
     live: Option<&mut Live<'_>>,
 ) -> Result<(), String> {
-    let (sensitivity, segmentation) = if command == "capture" || live.is_some() {
-        let mode = std::env::var_os("VOXD_VAD_MODE");
-        let sensitivity = match mode {
-            None => Sensitivity::default(),
-            Some(mode) => mode
-                .to_str()
-                .and_then(|mode| mode.parse::<u8>().ok())
-                .and_then(|mode| Sensitivity::try_from(mode).ok())
-                .ok_or("VOXD_VAD_MODE must be 0, 1, 2, or 3")?,
-        };
-        let segmentation = config::segmentation(|key| std::env::var_os(key))?;
-        if live.is_none() {
-            ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))
-                .map_err(|e| e.to_string())?;
-        }
-        (sensitivity, segmentation)
-    } else {
-        (Sensitivity::default(), Config::default())
-    };
     gst::init().map_err(|e| format!("GStreamer initialization failed: {e}"))?;
     if gst::version() < (1, 28, 0, 0) {
         return Err("Vox-d requires GStreamer 1.28 or newer".into());
     }
     let devices = Inputs::open()?;
     let inputs = devices.microphones();
-    if command == "devices" {
-        return list(&inputs).map_err(|e| e.to_string());
-    }
+    let (options, processing) = match audio {
+        Audio::Devices => return list(&inputs).map_err(|e| e.to_string()),
+        Audio::Inspect(source) => (source, None),
+        Audio::Capture(source, processing) => (source, Some(processing)),
+    };
     let mic = select(&inputs, options.device.as_deref())?;
     let requested = options.overrides.caps()?;
     if mic
@@ -137,8 +122,8 @@ fn execute(
     }
     let source = pipeline::element("pulsesrc")?;
     source.set_property("device", &mic.id);
-    source.set_property("buffer-time", 40_000i64);
-    source.set_property("latency-time", 10_000i64);
+    source.set_property("buffer-time", options.buffer_us);
+    source.set_property("latency-time", options.latency_us);
     let stream = AudioPipeline::new(source.clone(), &requested)?;
     let diagnostics: &mut dyn Write = if live.is_some() {
         &mut io::stderr()
@@ -153,21 +138,25 @@ fn execute(
         pipeline::canonical()
     )
     .map_err(|e| e.to_string())?;
-    if command == "config" {
+    let Some(processing) = processing else {
         return writeln!(
             io::stdout(),
             "Negotiated source: unavailable until capture starts"
         )
         .map_err(|e| e.to_string());
-    }
+    };
     capture(
         stream,
         &source,
         &devices.0.bus(),
         &mic.id,
         heartbeat,
-        (sensitivity, segmentation),
-        Session { live, diagnostics },
+        processing,
+        Session {
+            live,
+            diagnostics,
+            stop,
+        },
     )
 }
 
@@ -275,6 +264,7 @@ fn list(inputs: &[Microphone]) -> io::Result<()> {
 struct Session<'a, 'b> {
     live: Option<&'a mut Live<'b>>,
     diagnostics: &'a mut dyn Write,
+    stop: &'a AtomicBool,
 }
 
 impl Session<'_, '_> {
@@ -299,35 +289,37 @@ fn capture(
     devices: &gst::Bus,
     id: &str,
     heartbeat: &dyn Fn(),
-    (sensitivity, segmentation): (Sensitivity, Config),
+    processing: Processing,
     mut session: Session<'_, '_>,
 ) -> Result<(), String> {
     heartbeat();
     let start = Instant::now();
-    let mut detector = Detector::new(sensitivity);
-    let mut vad_stats = (std::env::var_os("VOXD_VAD_STATS").as_deref() == Some(OsStr::new("1")))
-        .then(VadStats::default);
-    let mut segmenter = Segmenter::new(segmentation);
-    let mut segment_stats = (std::env::var_os("VOXD_SEGMENT_STATS").as_deref()
-        == Some(OsStr::new("1")))
-    .then(SegmentStats::default);
+    let mut detector = Detector::new(processing.sensitivity);
+    let mut segmenter = Segmenter::new(processing.segmentation);
+    let mut vad_stats = processing.diagnostics.vad_stats.then(VadStats::default);
+    let mut segment_stats = processing
+        .diagnostics
+        .segment_stats
+        .then(SegmentStats::default);
+    let mut levels = processing
+        .diagnostics
+        .audio_levels
+        .then(AudioLevels::default);
     let mut last = start;
     let mut report = start;
     let mut shutdown = None;
     let mut last_pts = None;
-    let mut levels = (std::env::var_os("VOXD_AUDIO_LEVELS").as_deref() == Some(OsStr::new("1")))
-        .then(AudioLevels::default);
     let result = (|| -> Result<CaptureEnd, String> {
         stream.start()?;
         loop {
             if let Some(live) = &session.live {
                 live.check()?;
             }
-            if STOP.load(Ordering::Relaxed) && shutdown.is_none() {
+            if session.stop.load(Ordering::Relaxed) && shutdown.is_none() {
                 shutdown = Some(Instant::now());
                 stream.finish()?;
             }
-            if shutdown.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
+            if shutdown.is_some_and(|t| t.elapsed() > processing.eos_timeout) {
                 return Err("EOS drain timed out".into());
             }
             for msg in devices.iter().take(64) {
@@ -381,12 +373,12 @@ fn capture(
                         CaptureEnd::EndOfStream
                     });
                 }
-                Delivery::Pending if last.elapsed() > Duration::from_secs(5) => {
+                Delivery::Pending if last.elapsed() > processing.audio_timeout => {
                     return Err("no complete audio for five seconds".into());
                 }
                 Delivery::Pending => (),
             }
-            if report.elapsed() >= Duration::from_secs(1) {
+            if report.elapsed() >= processing.diagnostics.interval {
                 check_route(source, id)?;
                 let mut line = stats(
                     &stream,
@@ -595,6 +587,7 @@ fn stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     #[test]
     fn levels_aggregate_samples_and_reset_between_reports() {
         let mut levels = AudioLevels::default();
@@ -643,7 +636,7 @@ mod tests {
     #[test]
     fn source_overrides_are_constraints_without_invented_defaults() {
         gst::init().unwrap();
-        let parse = |args: &[&str]| Options::parse(args.iter().map(OsString::from)).unwrap();
+        let parse = |args: &[&str]| Source::parse(args.iter().map(OsString::from)).unwrap();
         let options = parse(&[
             "--device",
             "pulse:usb",

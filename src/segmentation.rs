@@ -12,7 +12,7 @@ const FRAME: Duration =
 // Cap allocation requests from configuration independently of the split policy.
 const STORAGE_BOUND: Duration = Duration::from_secs(300);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     pre_roll: usize,
     window: usize,
@@ -24,6 +24,14 @@ pub struct Config {
 }
 
 impl Config {
+    pub const DEFAULT_PRE_ROLL_MS: u64 = 300;
+    pub const DEFAULT_ONSET_WINDOW_MS: u64 = 100;
+    pub const DEFAULT_ONSET_VOTES: usize = 3;
+    pub const DEFAULT_LIMIT_MS: u64 = 30_000;
+    pub const DEFAULT_ENDPOINT_SILENCE_MS: u64 = 600;
+    pub const DEFAULT_MINIMUM_SPEECH_MS: u64 = 200;
+    pub const DEFAULT_TRAILING_PADDING_MS: u64 = 200;
+
     /// All durations must be whole frames. The limit includes pre-roll and
     /// must fit both the confirmation window and minimum eligible speech.
     /// The storage ceiling is five minutes. Silence must fit one segment so
@@ -76,13 +84,13 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Self::new(
-            Duration::from_millis(300),
-            Duration::from_millis(100),
-            3,
-            Duration::from_secs(30),
-            Duration::from_millis(600),
-            Duration::from_millis(200),
-            Duration::from_millis(200),
+            Duration::from_millis(Self::DEFAULT_PRE_ROLL_MS),
+            Duration::from_millis(Self::DEFAULT_ONSET_WINDOW_MS),
+            Self::DEFAULT_ONSET_VOTES,
+            Duration::from_millis(Self::DEFAULT_LIMIT_MS),
+            Duration::from_millis(Self::DEFAULT_ENDPOINT_SILENCE_MS),
+            Duration::from_millis(Self::DEFAULT_MINIMUM_SPEECH_MS),
+            Duration::from_millis(Self::DEFAULT_TRAILING_PADDING_MS),
         )
         .expect("valid default segmentation timings")
     }

@@ -209,3 +209,18 @@ fn listen_validates_audio_and_asr_before_opening_the_microphone() {
         assert!(!stderr.contains("ASR ready"));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn listen_keeps_model_startup_before_capture_settings_validation() {
+    let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
+        .env_clear()
+        .env("VOXD_VAD_MODE", "invalid")
+        .args(["listen", "--model", "Cargo.toml"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("ASR startup failed"), "{stderr}");
+    assert!(stderr.contains("checksum mismatch"), "{stderr}");
+}

@@ -61,13 +61,21 @@ pub struct Config {
 
 impl Config {
     pub fn new(language: &str, threads: Option<i32>, translate: bool) -> Result<Self, String> {
+        Self::with_overrides(Some(language), threads, Some(translate))
+    }
+
+    /// Absent overrides keep the corresponding decoding defaults.
+    pub fn with_overrides(
+        language: Option<&str>,
+        threads: Option<i32>,
+        translate: Option<bool>,
+    ) -> Result<Self, String> {
+        let mut config = Self::default();
         // GGML_MAX_N_THREADS in the bundled ggml.h.
         if threads.is_some_and(|n| !(1..=512).contains(&n)) {
             return Err("ASR thread count must be between 1 and 512".into());
         }
-        let language = if language.eq_ignore_ascii_case("auto") {
-            None
-        } else {
+        if let Some(language) = language.filter(|code| !code.eq_ignore_ascii_case("auto")) {
             let id = (0..LANGUAGE_COUNT)
                 .find(|&id| {
                     model_language(id as i32)
@@ -76,13 +84,15 @@ impl Config {
                 .ok_or_else(|| {
                     format!("unsupported ASR language {language:?}, use auto or a Tiny/Base language code")
                 })?;
-            Some(id)
-        };
-        Ok(Self {
-            language,
-            threads,
-            translate,
-        })
+            config.language = Some(id);
+        }
+        if let Some(threads) = threads {
+            config.threads = Some(threads);
+        }
+        if let Some(translate) = translate {
+            config.translate = translate;
+        }
+        Ok(config)
     }
 
     fn params(self) -> FullParams<'static, 'static> {
