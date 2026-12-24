@@ -1,14 +1,21 @@
 use std::process::Command;
 
+fn cli() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_voxd"));
+    command.env_clear().env(
+        "XDG_CONFIG_HOME",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/absent-xdg-config"
+        ),
+    );
+    command
+}
+
 #[test]
 fn help_matches_running_without_arguments() {
-    let help = Command::new(env!("CARGO_BIN_EXE_voxd"))
-        .arg("--help")
-        .output()
-        .expect("run voxd --help");
-    let default = Command::new(env!("CARGO_BIN_EXE_voxd"))
-        .output()
-        .expect("run voxd without arguments");
+    let help = cli().arg("--help").output().expect("run voxd --help");
+    let default = cli().output().expect("run voxd without arguments");
 
     assert!(help.status.success());
     assert!(default.status.success());
@@ -38,7 +45,7 @@ fn config_rejects_invalid_options_before_querying_audio() {
         (["--sample-format", "pcm"], "unknown sample format"),
         (["--channels", "--device"], "requires a value"),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
+        let output = cli()
             .arg("config")
             .args(args)
             .output()
@@ -53,7 +60,7 @@ fn config_rejects_invalid_options_before_querying_audio() {
 #[cfg(target_os = "linux")]
 #[test]
 fn capture_reuses_configuration_validation() {
-    let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
+    let output = cli()
         .args(["capture", "--channels", "0"])
         .output()
         .expect("run voxd capture with invalid channels");
@@ -64,10 +71,7 @@ fn capture_reuses_configuration_validation() {
 
 #[test]
 fn version_comes_from_cargo_metadata() {
-    let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
-        .arg("--version")
-        .output()
-        .expect("run voxd --version");
+    let output = cli().arg("--version").output().expect("run voxd --version");
 
     assert!(output.status.success());
     assert_eq!(
@@ -79,10 +83,7 @@ fn version_comes_from_cargo_metadata() {
 
 #[test]
 fn unknown_argument_fails_and_reports_the_argument() {
-    let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
-        .arg("--unknown")
-        .output()
-        .expect("run voxd --unknown");
+    let output = cli().arg("--unknown").output().expect("run voxd --unknown");
 
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
@@ -91,7 +92,7 @@ fn unknown_argument_fails_and_reports_the_argument() {
 
 #[test]
 fn devices_rejects_extra_arguments_before_querying_audio() {
-    let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
+    let output = cli()
         .args(["devices", "--unknown"])
         .output()
         .expect("run voxd devices --unknown");
@@ -104,7 +105,7 @@ fn devices_rejects_extra_arguments_before_querying_audio() {
 #[cfg(target_os = "linux")]
 #[test]
 fn capture_rejects_invalid_vad_mode_before_connecting_to_audio() {
-    let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
+    let output = cli()
         .env("VOXD_VAD_MODE", "4")
         .arg("capture")
         .output()
@@ -128,7 +129,7 @@ fn transcribe_checks_arguments_and_model_before_inference() {
             "checksum mismatch",
         ),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
+        let output = cli()
             .env_remove("VOXD_ASR_MODEL")
             .args(args)
             .output()
@@ -148,7 +149,7 @@ fn asr_overrides_validate_before_native_loading() {
         ("VOXD_ASR_LANGUAGE", "invalid", "unsupported ASR language"),
         ("VOXD_ASR_TRANSLATE", "yes", "0 or 1"),
     ] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_voxd"));
+        let mut cmd = cli();
         cmd.env_remove("VOXD_ASR_THREADS")
             .env_remove("VOXD_ASR_LANGUAGE")
             .env_remove("VOXD_ASR_TRANSLATE")
@@ -193,7 +194,7 @@ fn listen_validates_audio_and_asr_before_opening_the_microphone() {
         ),
         (vec!["file.wav"], "unexpected listen argument"),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
+        let output = cli()
             .env_remove("VOXD_ASR_MODEL")
             .env_remove("VOXD_ASR_LANGUAGE")
             .env_remove("VOXD_ASR_THREADS")
@@ -213,8 +214,7 @@ fn listen_validates_audio_and_asr_before_opening_the_microphone() {
 #[cfg(target_os = "linux")]
 #[test]
 fn listen_keeps_model_startup_before_capture_settings_validation() {
-    let output = Command::new(env!("CARGO_BIN_EXE_voxd"))
-        .env_clear()
+    let output = cli()
         .env("VOXD_VAD_MODE", "invalid")
         .args(["listen", "--model", "Cargo.toml"])
         .output()

@@ -1,3 +1,5 @@
+pub(super) mod file;
+
 use std::{
     ffi::{OsStr, OsString},
     num::{NonZeroU16, NonZeroU32},
@@ -85,25 +87,34 @@ impl Processing {
     // Listen resolves these settings at capture startup, after the worker
     // reports readiness. Standalone capture resolves them before audio I/O.
     pub(super) fn resolve(
+        file: &file::File,
         mut lookup: impl FnMut(&str) -> Option<OsString>,
     ) -> Result<Self, String> {
         let sensitivity = match lookup("VOXD_VAD_MODE") {
-            None => Sensitivity::default(),
+            None => file
+                .vad
+                .mode
+                .map(Sensitivity::try_from)
+                .transpose()
+                .map_err(|err| format!("[vad].mode: {err}"))?
+                .unwrap_or_default(),
             Some(mode) => mode
                 .to_str()
                 .and_then(|mode| mode.parse::<u8>().ok())
                 .and_then(|mode| Sensitivity::try_from(mode).ok())
                 .ok_or("VOXD_VAD_MODE must be 0, 1, 2, or 3")?,
         };
-        let segmentation = segmentation(&mut lookup)?;
-        let mut enabled = |key| lookup(key).as_deref() == Some(OsStr::new("1"));
+        let segmentation = segmentation(&file.segmentation, &mut lookup)?;
+        let mut enabled = |key, fallback: Option<bool>| {
+            lookup(key).map_or(fallback.unwrap_or_default(), |value| value == "1")
+        };
         Ok(Self {
             sensitivity,
             segmentation,
             diagnostics: Diagnostics {
-                audio_levels: enabled("VOXD_AUDIO_LEVELS"),
-                vad_stats: enabled("VOXD_VAD_STATS"),
-                segment_stats: enabled("VOXD_SEGMENT_STATS"),
+                audio_levels: enabled("VOXD_AUDIO_LEVELS", file.diagnostics.audio_levels),
+                vad_stats: enabled("VOXD_VAD_STATS", file.diagnostics.vad_stats),
+                segment_stats: enabled("VOXD_SEGMENT_STATS", file.diagnostics.segment_stats),
                 interval: Duration::from_secs(1),
             },
             eos_timeout: Duration::from_secs(1),
@@ -116,16 +127,17 @@ impl Config {
     pub(super) fn audio(
         command: &OsStr,
         args: impl Iterator<Item = OsString>,
+        file: &file::File,
         lookup: impl FnMut(&str) -> Option<OsString>,
     ) -> Result<Self, String> {
         let command = if command == "devices" {
             Audio::Devices
         } else {
-            let source = Source::parse(args)?;
+            let source = Source::parse(args)?.with_file(&file.capture)?;
             if command == "config" {
                 Audio::Inspect(source)
             } else {
-                Audio::Capture(source, Processing::resolve(lookup)?)
+                Audio::Capture(source, Processing::resolve(file, lookup)?)
             }
         };
         Ok(Self::Audio {
@@ -135,33 +147,42 @@ impl Config {
     }
 }
 
-fn worker(mut lookup: impl FnMut(&str) -> Option<OsString>) -> Result<InferenceWorker, String> {
+fn worker(
+    file: &file::Worker,
+    mut lookup: impl FnMut(&str) -> Option<OsString>,
+) -> Result<InferenceWorker, String> {
     let mut worker = InferenceWorker::default();
     let drain = &mut worker.drain;
-    if let Some(value) = lookup("VOXD_ASR_DRAIN_MS") {
-        let ms = value
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-            .ok_or("VOXD_ASR_DRAIN_MS must be a non-negative 32-bit millisecond count")?;
+    let ms = if let Some(value) = lookup("VOXD_ASR_DRAIN_MS") {
+        Some(
+            value
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or("VOXD_ASR_DRAIN_MS must be a non-negative 32-bit millisecond count")?,
+        )
+    } else {
+        file.drain_ms
+    };
+    if let Some(ms) = ms {
         drain.timeout = Duration::from_millis(ms.into());
     }
-    if let Some(value) = lookup("VOXD_ASR_STATS") {
-        drain.stats = match value.to_str() {
-            Some("1") => true,
-            Some("0") => false,
-            _ => return Err("VOXD_ASR_STATS must be 0 or 1".into()),
-        };
-    }
+    drain.stats = match lookup("VOXD_ASR_STATS").as_deref().map(OsStr::to_str) {
+        None => file.stats.unwrap_or(drain.stats),
+        Some(Some("1")) => true,
+        Some(Some("0")) => false,
+        _ => return Err("VOXD_ASR_STATS must be 0 or 1".into()),
+    };
     Ok(worker)
 }
 
 fn segmentation(
+    file: &file::Segmentation,
     mut lookup: impl FnMut(&str) -> Option<OsString>,
 ) -> Result<segmentation::Config, String> {
     use segmentation::Config;
 
-    let mut setting = |key, default| match lookup(key) {
-        None => Ok(default),
+    let mut setting = |key, fallback: Option<u64>, default| match lookup(key) {
+        None => Ok(fallback.unwrap_or(default)),
         Some(value) => value
             .to_str()
             .and_then(|value| value.parse::<u64>().ok())
@@ -169,14 +190,17 @@ fn segmentation(
     };
     let pre_roll = Duration::from_millis(setting(
         "VOXD_SEGMENT_PRE_ROLL_MS",
+        file.pre_roll_ms,
         Config::DEFAULT_PRE_ROLL_MS,
     )?);
     let window = Duration::from_millis(setting(
         "VOXD_SEGMENT_ONSET_WINDOW_MS",
+        file.onset_window_ms,
         Config::DEFAULT_ONSET_WINDOW_MS,
     )?);
     let votes = usize::try_from(setting(
         "VOXD_SEGMENT_ONSET_VOTES",
+        file.onset_votes,
         Config::DEFAULT_ONSET_VOTES as u64,
     )?)
     .map_err(|_| "VOXD_SEGMENT_ONSET_VOTES exceeds the supported range")?;
@@ -184,21 +208,30 @@ fn segmentation(
         pre_roll,
         window,
         votes,
-        Duration::from_millis(setting("VOXD_SEGMENT_MAX_MS", Config::DEFAULT_LIMIT_MS)?),
+        Duration::from_millis(setting(
+            "VOXD_SEGMENT_MAX_MS",
+            file.max_ms,
+            Config::DEFAULT_LIMIT_MS,
+        )?),
         Duration::from_millis(setting(
             "VOXD_SEGMENT_SILENCE_MS",
+            file.silence_ms,
             Config::DEFAULT_ENDPOINT_SILENCE_MS,
         )?),
         Duration::from_millis(setting(
             "VOXD_SEGMENT_MIN_SPEECH_MS",
+            file.min_speech_ms,
             Config::DEFAULT_MINIMUM_SPEECH_MS,
         )?),
         Duration::from_millis(setting(
             "VOXD_SEGMENT_PADDING_MS",
+            file.padding_ms,
             Config::DEFAULT_TRAILING_PADDING_MS,
         )?),
     )
-    .map_err(|err| format!("invalid VOXD_SEGMENT_* configuration: {err}"))
+    .map_err(|err| {
+        format!("invalid VOXD_SEGMENT_* configuration or [segmentation] settings: {err}")
+    })
 }
 
 #[derive(Default)]
@@ -264,6 +297,28 @@ impl Source {
         }
         Ok(options)
     }
+
+    fn with_file(mut self, file: &file::Capture) -> Result<Self, String> {
+        if self.device.is_none() {
+            self.device = file
+                .device
+                .as_deref()
+                .map(parse_device_id)
+                .transpose()
+                .map_err(|err| format!("[capture].device: {err}"))?;
+        }
+        if self.overrides.sample_format.is_none() {
+            self.overrides.sample_format = file
+                .sample_format
+                .as_deref()
+                .map(parse_sample_format)
+                .transpose()
+                .map_err(|err| format!("[capture].sample_format: {err}"))?;
+        }
+        self.overrides.channels = self.overrides.channels.or(file.channels);
+        self.overrides.sample_rate = self.overrides.sample_rate.or(file.sample_rate);
+        Ok(self)
+    }
 }
 
 fn parse_device_id(value: &str) -> Result<String, String> {
@@ -313,6 +368,7 @@ impl Overrides {
 pub(super) fn recognition(
     mut args: impl Iterator<Item = OsString>,
     listen: bool,
+    file: &file::File,
     mut lookup: impl FnMut(&str) -> Option<OsString>,
 ) -> Result<Config, String> {
     let mut model = None;
@@ -365,8 +421,10 @@ pub(super) fn recognition(
     }
     let path = model
         .or_else(|| lookup("VOXD_ASR_MODEL"))
-        .filter(|p| !p.is_empty())
-        .ok_or("provide --model or set VOXD_ASR_MODEL")?;
+        .map(PathBuf::from)
+        .or_else(|| file.asr.model.clone())
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or("provide --model or set VOXD_ASR_MODEL or [asr].model")?;
     let language = language.or_else(|| lookup("VOXD_ASR_LANGUAGE"));
     let threads = threads
         .or_else(|| lookup("VOXD_ASR_THREADS"))
@@ -375,12 +433,13 @@ pub(super) fn recognition(
                 .and_then(|s| s.parse().ok())
                 .ok_or("ASR thread count must be an integer")
         })
-        .transpose()?;
+        .transpose()?
+        .or(file.asr.threads);
     let translate = if translate {
         Some(true)
     } else {
         match lookup("VOXD_ASR_TRANSLATE").as_deref() {
-            None => None,
+            None => file.asr.translate,
             Some(value) if value == "0" => Some(false),
             Some(value) if value == "1" => Some(true),
             _ => return Err("VOXD_ASR_TRANSLATE must be 0 or 1".into()),
@@ -389,16 +448,17 @@ pub(super) fn recognition(
     let language = language
         .as_deref()
         .map(|value| value.to_str().ok_or("ASR language must be UTF-8"))
-        .transpose()?;
+        .transpose()?
+        .or(file.asr.language.as_deref());
     let asr = Asr {
-        model: path.into(),
+        model: path,
         decoding: asr::Config::with_overrides(language, threads, translate)?,
     };
     if let Some(input) = input {
         Ok(Config::Transcribe { input, asr })
     } else {
-        let source = Source::parse(audio.into_iter())?;
-        let worker = worker(lookup)?;
+        let source = Source::parse(audio.into_iter())?.with_file(&file.capture)?;
+        let worker = worker(&file.worker, lookup)?;
         Ok(Config::Listen {
             source,
             asr,
@@ -420,7 +480,13 @@ mod tests {
         let Config::Audio {
             command: Audio::Capture(source, processing),
             watchdog,
-        } = Config::audio(OsStr::new("capture"), args(&[]), |_| None).unwrap()
+        } = Config::audio(
+            OsStr::new("capture"),
+            args(&[]),
+            &file::File::default(),
+            |_| None,
+        )
+        .unwrap()
         else {
             panic!("expected capture");
         };
@@ -457,6 +523,7 @@ mod tests {
                 "--channels",
                 "2",
             ]),
+            &file::File::default(),
             |key| match key {
                 "VOXD_VAD_MODE" => Some("3".into()),
                 "VOXD_SEGMENT_MAX_MS" => Some("2000".into()),
@@ -485,14 +552,17 @@ mod tests {
 
     #[test]
     fn recognition_resolves_only_settings_used_by_the_command() {
-        let Config::Transcribe { input, asr } =
-            recognition(args(&["speech.wav"]), false, |key| match key {
+        let Config::Transcribe { input, asr } = recognition(
+            args(&["speech.wav"]),
+            false,
+            &file::File::default(),
+            |key| match key {
                 "VOXD_ASR_MODEL" => Some("env.bin".into()),
                 "VOXD_ASR_LANGUAGE" | "VOXD_ASR_THREADS" | "VOXD_ASR_TRANSLATE" => None,
                 _ => panic!("unexpected lookup: {key}"),
-            })
-            .unwrap()
-        else {
+            },
+        )
+        .unwrap() else {
             panic!("expected transcribe");
         };
         assert_eq!(input, PathBuf::from("speech.wav"));
@@ -516,6 +586,7 @@ mod tests {
                 "--translate",
             ]),
             true,
+            &file::File::default(),
             |key| match key {
                 "VOXD_ASR_DRAIN_MS" => Some("125".into()),
                 "VOXD_ASR_STATS" => Some("1".into()),
@@ -534,21 +605,132 @@ mod tests {
         assert!(worker.drain.stats);
 
         for command in ["config", "devices"] {
-            Config::audio(OsStr::new(command), args(&[]), |key| {
-                panic!("unexpected lookup: {key}")
-            })
+            Config::audio(
+                OsStr::new(command),
+                args(&[]),
+                &file::File::default(),
+                |key| panic!("unexpected lookup: {key}"),
+            )
             .unwrap();
         }
     }
 
     #[test]
+    fn partial_file_settings_feed_capture_and_listen() {
+        let file = toml::from_str(
+            r#"
+            [capture]
+            device = "pulse:file"
+            sample_rate = 48000
+            channels = 2
+            sample_format = "f32"
+
+            [vad]
+            mode = 2
+
+            [segmentation]
+            max_ms = 2000
+
+            [asr]
+            model = "file.bin"
+            language = "fr"
+            threads = 2
+            translate = true
+
+            [worker]
+            drain_ms = 400
+            stats = true
+
+            [diagnostics]
+            audio_levels = true
+            vad_stats = true
+        "#,
+        )
+        .unwrap();
+
+        let Config::Audio {
+            command: Audio::Capture(source, processing),
+            ..
+        } = Config::audio(
+            OsStr::new("capture"),
+            args(&["--channels", "1"]),
+            &file,
+            |key| match key {
+                "VOXD_VAD_MODE" => Some("3".into()),
+                "VOXD_VAD_STATS" => Some("0".into()),
+                _ => None,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected capture");
+        };
+        assert_eq!(source.device.as_deref(), Some("file"));
+        assert_eq!(
+            source.overrides.sample_rate.map(NonZeroU32::get),
+            Some(48000)
+        );
+        assert_eq!(source.overrides.channels.map(NonZeroU16::get), Some(1));
+        assert_eq!(source.overrides.sample_format, Some("F32LE"));
+        assert_eq!(processing.sensitivity, Sensitivity::VeryAggressive);
+        let ms = Duration::from_millis;
+        assert_eq!(
+            processing.segmentation,
+            segmentation::Config::new(ms(300), ms(100), 3, ms(2000), ms(600), ms(200), ms(200))
+                .unwrap()
+        );
+        assert!(processing.diagnostics.audio_levels);
+        assert!(!processing.diagnostics.vad_stats);
+        assert!(!processing.diagnostics.segment_stats);
+
+        let Config::Listen {
+            source,
+            asr,
+            worker,
+        } = recognition(args(&["--threads", "4"]), true, &file, |key| match key {
+            "VOXD_ASR_MODEL" => Some("env.bin".into()),
+            "VOXD_ASR_THREADS" => panic!("CLI threads must override environment"),
+            "VOXD_ASR_DRAIN_MS" => Some("250".into()),
+            _ => None,
+        })
+        .unwrap()
+        else {
+            panic!("expected listen");
+        };
+        assert_eq!(source.device.as_deref(), Some("file"));
+        assert_eq!(asr.model, PathBuf::from("env.bin"));
+        assert_eq!(asr.decoding, asr::Config::new("fr", Some(4), true).unwrap());
+        assert_eq!(worker.drain.timeout, ms(250));
+        assert!(worker.drain.stats);
+    }
+
+    #[test]
+    fn file_semantics_are_validated_for_the_selected_command() {
+        let file = toml::from_str("[vad]\nmode = 4\n[asr]\nmodel = 'file.bin'").unwrap();
+        let result = Config::audio(OsStr::new("capture"), args(&[]), &file, |_| None);
+        assert!(matches!(result, Err(message) if message.contains("[vad].mode")));
+        assert!(recognition(args(&["speech.wav"]), false, &file, |_| None).is_ok());
+
+        let file = toml::from_str("[segmentation]\nsilence_ms = 601").unwrap();
+        let result = Processing::resolve(&file, |_| None);
+        assert!(matches!(result, Err(message) if message.contains("multiples of 20 ms")));
+        let resolved = Processing::resolve(&file, |key| {
+            (key == "VOXD_SEGMENT_SILENCE_MS").then(|| "600".into())
+        })
+        .unwrap();
+        assert_eq!(resolved.segmentation, segmentation::Config::default());
+    }
+
+    #[test]
     fn drain_settings() {
-        let defaults = worker(|_| None).unwrap().drain;
+        let defaults = worker(&file::Worker::default(), |_| None).unwrap().drain;
         assert_eq!(defaults.timeout, Duration::from_secs(10));
         assert!(!defaults.stats);
-        let enabled = worker(|key| Some(if key == "VOXD_ASR_STATS" { "1" } else { "125" }.into()))
-            .unwrap()
-            .drain;
+        let enabled = worker(&file::Worker::default(), |key| {
+            Some(if key == "VOXD_ASR_STATS" { "1" } else { "125" }.into())
+        })
+        .unwrap()
+        .drain;
         assert_eq!(enabled.timeout, Duration::from_millis(125));
         assert!(enabled.stats);
         for (name, value) in [
@@ -557,23 +739,32 @@ mod tests {
             ("VOXD_ASR_STATS", "yes"),
         ] {
             assert!(
-                worker(|key| (key == name).then(|| value.into()))
-                    .unwrap_err()
-                    .contains(name)
+                worker(&file::Worker::default(), |key| (key == name)
+                    .then(|| value.into()))
+                .unwrap_err()
+                .contains(name)
             );
         }
     }
 
     #[test]
     fn segmentation_settings_validate_overrides_before_capture() {
-        assert!(segmentation(|_| None).is_ok());
-        assert!(segmentation(|key| (key == "VOXD_SEGMENT_MAX_MS").then(|| "2000".into())).is_ok());
+        assert!(segmentation(&file::Segmentation::default(), |_| None).is_ok());
+        assert!(
+            segmentation(&file::Segmentation::default(), |key| (key
+                == "VOXD_SEGMENT_MAX_MS")
+                .then(|| "2000".into()))
+            .is_ok()
+        );
 
-        let invalid = segmentation(|key| (key == "VOXD_SEGMENT_ONSET_VOTES").then(|| "-1".into()));
+        let invalid = segmentation(&file::Segmentation::default(), |key| {
+            (key == "VOXD_SEGMENT_ONSET_VOTES").then(|| "-1".into())
+        });
         assert!(matches!(invalid, Err(message) if message.contains("VOXD_SEGMENT_ONSET_VOTES")));
 
-        let misaligned =
-            segmentation(|key| (key == "VOXD_SEGMENT_SILENCE_MS").then(|| "601".into()));
+        let misaligned = segmentation(&file::Segmentation::default(), |key| {
+            (key == "VOXD_SEGMENT_SILENCE_MS").then(|| "601".into())
+        });
         assert!(matches!(misaligned, Err(message) if message.contains("multiples of 20 ms")));
     }
 }

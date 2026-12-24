@@ -15,6 +15,7 @@ const USAGE: &str =
                    [--language <auto|code>] [--threads <count>] [--translate]
        voxd transcribe [--model <ggml-file>] [--language <auto|code>]
                        [--threads <count>] [--translate] <audio.wav>
+       Use --config <path> before or after an audio command to select a TOML file.
        VOXD_ASR_MODEL supplies the default model path.
 
 Press Ctrl+C to stop capture and drain accepted transcripts.
@@ -24,16 +25,41 @@ Sample formats: i16, i24, i32, u8, f32 (Pulse source caps).";
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let option = args.next();
+    #[cfg(target_os = "linux")]
+    let mut option = option;
+    #[cfg(target_os = "linux")]
+    let mut config_path = None;
+    #[cfg(target_os = "linux")]
+    while option.as_deref() == Some(OsStr::new("--config")) {
+        if let Err(err) = config::file::take_path(&mut config_path, &mut args) {
+            return report_result(Err(err));
+        }
+        option = args.next();
+    }
     let Some(option) = option.as_deref() else {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     };
 
     #[cfg(target_os = "linux")]
-    if option == "transcribe" || option == "listen" {
-        return report_result(
-            config::recognition(args, option == "listen", |key| env::var_os(key)).and_then(run),
-        );
+    if matches!(
+        option.to_str(),
+        Some("devices" | "config" | "capture" | "listen" | "transcribe")
+    ) {
+        let args = match config::file::command_args(args, &mut config_path) {
+            Ok(args) => args,
+            Err(err) => return report_result(Err(err)),
+        };
+        if option == "devices"
+            && let Some(arg) = args.first()
+        {
+            return unexpected_argument(arg);
+        }
+        return report_result(run_audio_command(
+            option,
+            args.into_iter(),
+            config_path.as_deref(),
+        ));
     }
     if option != "config" && option != "capture" {
         if option != "--help" && option != "--version" && option != "devices" {
@@ -44,11 +70,6 @@ fn main() -> ExitCode {
         }
     }
     if option == "devices" || option == "config" || option == "capture" {
-        #[cfg(target_os = "linux")]
-        return report_result(
-            config::Config::audio(option, args, |key| env::var_os(key)).and_then(run),
-        );
-        #[cfg(not(target_os = "linux"))]
         return report_result(Err("audio commands require Linux with GStreamer".into()));
     } else if option == "--version" {
         println!("voxd {}", env!("CARGO_PKG_VERSION"));
@@ -74,7 +95,22 @@ fn unexpected_argument(arg: &OsStr) -> ExitCode {
 }
 
 #[cfg(target_os = "linux")]
-fn run(config: config::Config) -> Result<(), String> {
+fn run_audio_command(
+    command: &OsStr,
+    args: impl Iterator<Item = std::ffi::OsString>,
+    path: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let file = config::file::File::load(path)?;
+    let settings = if command == "listen" || command == "transcribe" {
+        config::recognition(args, command == "listen", &file, |key| env::var_os(key))?
+    } else {
+        config::Config::audio(command, args, &file, |key| env::var_os(key))?
+    };
+    run(settings, &file)
+}
+
+#[cfg(target_os = "linux")]
+fn run(config: config::Config, file: &config::file::File) -> Result<(), String> {
     use config::Config;
     use std::io::Write;
     use voxd::asr::Recognizer;
@@ -87,7 +123,7 @@ fn run(config: config::Config) -> Result<(), String> {
             worker,
         } => {
             return devices::listen(source, asr, worker, || {
-                config::Processing::resolve(|key| env::var_os(key))
+                config::Processing::resolve(file, |key| env::var_os(key))
             });
         }
         Config::Transcribe { input, asr } => (input, asr),
