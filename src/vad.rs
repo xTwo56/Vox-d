@@ -4,12 +4,13 @@ use webrtc_vad::{SampleRate, Vad, VadMode};
 
 /// Higher modes reject more non-speech but can miss quieter speech.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Sensitivity {
     #[default]
-    Quality,
-    LowBitrate,
-    Aggressive,
-    VeryAggressive,
+    Quality = 0,
+    LowBitrate = 1,
+    Aggressive = 2,
+    VeryAggressive = 3,
 }
 
 impl TryFrom<u8> for Sensitivity {

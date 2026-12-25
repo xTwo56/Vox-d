@@ -98,6 +98,22 @@ impl Config {
         Ok(self)
     }
 
+    /// The configured source language, or automatic detection.
+    pub fn language(self) -> &'static str {
+        self.language
+            .and_then(|id| model_language(id as i32))
+            .unwrap_or("auto")
+    }
+
+    /// The configured thread count, or the native default when omitted.
+    pub fn thread_count(self) -> Option<i32> {
+        self.threads
+    }
+
+    pub fn translates(self) -> bool {
+        self.translate
+    }
+
     fn params(self) -> FullParams<'static, 'static> {
         let template = || {
             let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
@@ -134,11 +150,7 @@ impl Config {
 
 impl std::fmt::Display for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let language = self
-            .language
-            .and_then(|id| model_language(id as i32))
-            .unwrap_or("auto");
-        write!(f, "language={language} threads=")?;
+        write!(f, "language={} threads=", self.language())?;
         match self.threads {
             Some(threads) => write!(f, "{threads}")?,
             None => f.write_str("native default")?,

@@ -84,12 +84,30 @@ pub(super) struct Diagnostics {
     pub(super) interval: Duration,
 }
 
+impl Default for Processing {
+    fn default() -> Self {
+        Self {
+            sensitivity: Sensitivity::default(),
+            segmentation: segmentation::Config::default(),
+            diagnostics: Diagnostics {
+                audio_levels: false,
+                vad_stats: false,
+                segment_stats: false,
+                interval: Duration::from_secs(1),
+            },
+            eos_timeout: Duration::from_secs(1),
+            audio_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
 impl Processing {
     fn resolve(
         file: &file::File,
         mut lookup: impl FnMut(&str) -> Option<OsString>,
     ) -> Result<Self, String> {
-        let sensitivity = integer(
+        let mut settings = Self::default();
+        settings.sensitivity = integer(
             &mut lookup,
             "VOXD_VAD_MODE",
             "[vad].mode",
@@ -101,22 +119,28 @@ impl Processing {
                     .and_then(|mode| Sensitivity::try_from(mode).ok())
             },
         )?
-        .unwrap_or_default();
-        let segmentation = segmentation(&file.segmentation, &mut lookup)?;
-        let mut enabled =
-            |key, fallback| switch(lookup(key), key, fallback).map(Option::unwrap_or_default);
-        Ok(Self {
-            sensitivity,
-            segmentation,
-            diagnostics: Diagnostics {
-                audio_levels: enabled("VOXD_AUDIO_LEVELS", file.diagnostics.audio_levels)?,
-                vad_stats: enabled("VOXD_VAD_STATS", file.diagnostics.vad_stats)?,
-                segment_stats: enabled("VOXD_SEGMENT_STATS", file.diagnostics.segment_stats)?,
-                interval: Duration::from_secs(1),
-            },
-            eos_timeout: Duration::from_secs(1),
-            audio_timeout: Duration::from_secs(5),
-        })
+        .unwrap_or(settings.sensitivity);
+        settings.segmentation = segmentation(&file.segmentation, &mut lookup)?;
+        let diagnostics = &mut settings.diagnostics;
+        let mut enabled = |key, fallback, default| {
+            switch(lookup(key), key, fallback).map(|value| value.unwrap_or(default))
+        };
+        diagnostics.audio_levels = enabled(
+            "VOXD_AUDIO_LEVELS",
+            file.diagnostics.audio_levels,
+            diagnostics.audio_levels,
+        )?;
+        diagnostics.vad_stats = enabled(
+            "VOXD_VAD_STATS",
+            file.diagnostics.vad_stats,
+            diagnostics.vad_stats,
+        )?;
+        diagnostics.segment_stats = enabled(
+            "VOXD_SEGMENT_STATS",
+            file.diagnostics.segment_stats,
+            diagnostics.segment_stats,
+        )?;
+        Ok(settings)
     }
 }
 

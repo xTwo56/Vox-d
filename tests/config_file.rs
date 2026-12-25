@@ -312,3 +312,147 @@ fn command_scopes_and_override_failures_are_preserved() {
         &["VOXD_SEGMENT_STATS must be 0 or 1"],
     );
 }
+
+#[test]
+fn print_default_ignores_overrides_and_existing_configuration() {
+    let dir = TestDir::new();
+    let file = dir.write(".config/voxd/config.toml", "[broken");
+    let output = dir
+        .cli()
+        .env("VOXD_ASR_MODEL", "machine-specific-model.bin")
+        .env("VOXD_VAD_MODE", "invalid")
+        .env("VOXD_ASR_TRANSLATE", "1")
+        .args(["config", "--print-default"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(output.stderr.is_empty());
+    let explicit = dir
+        .cli()
+        .args(["config", "--print-default", "--config", "missing.toml"])
+        .output()
+        .unwrap();
+    assert!(explicit.status.success(), "{:?}", explicit.stderr);
+    assert_eq!(explicit.stdout, output.stdout);
+    assert!(!dir.0.join("missing.toml").exists());
+    let contents = String::from_utf8(output.stdout).unwrap();
+    let parsed: toml::Table = toml::from_str(&contents).unwrap();
+    let asr = parsed["asr"].as_table().unwrap();
+    assert!(!asr.contains_key("model"));
+    assert!(!asr.contains_key("threads"));
+    assert_eq!(asr["translate"].as_bool(), Some(false));
+    assert!(parsed["capture"].as_table().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(file).unwrap(), "[broken");
+
+    let generated = dir.write("generated.toml", &contents);
+    let output = dir
+        .cli()
+        .args(["config", "--resolved", "--config"])
+        .arg(generated)
+        .output()
+        .unwrap();
+    let empty = dir.write("empty.toml", "");
+    let defaults = dir
+        .cli()
+        .args(["config", "--resolved", "--config"])
+        .arg(empty)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(defaults.status.success(), "{:?}", defaults.stderr);
+    assert_eq!(output.stdout, defaults.stdout);
+}
+
+#[test]
+fn init_creates_default_and_custom_files_with_identical_contents() {
+    let dir = TestDir::new();
+    let printed = dir
+        .cli()
+        .args(["config", "--print-default"])
+        .output()
+        .unwrap();
+    assert!(printed.status.success(), "{:?}", printed.stderr);
+    assert!(!dir.0.join(".config").exists());
+
+    for (args, dest) in [
+        (vec!["config", "--init"], ".config/voxd/config.toml"),
+        (
+            vec!["--config", "nested/settings.toml", "config", "--init"],
+            "nested/settings.toml",
+        ),
+        (
+            vec!["config", "--init", "--config", "local.toml"],
+            "local.toml",
+        ),
+    ] {
+        let created = dir.cli().args(args).output().unwrap();
+        assert!(created.status.success(), "{:?}", created.stderr);
+        assert_eq!(fs::read(dir.0.join(dest)).unwrap(), printed.stdout);
+    }
+    let xdg = dir.0.join("xdg");
+    let created = dir
+        .cli()
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["config", "--init"])
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{:?}", created.stderr);
+    assert_eq!(
+        fs::read(xdg.join("voxd/config.toml")).unwrap(),
+        printed.stdout
+    );
+}
+
+#[test]
+fn init_refuses_existing_entries_and_reports_parent_errors() {
+    let dir = TestDir::new();
+    let existing = dir.write(".config/voxd/config.toml", "keep this even if broken [");
+    failure(
+        dir.cli().args(["config", "--init"]).output().unwrap(),
+        &["already exists", "config.toml"],
+    );
+    assert_eq!(
+        fs::read_to_string(existing).unwrap(),
+        "keep this even if broken ["
+    );
+
+    let blocked = dir.write("blocked", "regular file");
+    let attempt = |path: &Path| {
+        dir.cli()
+            .args(["config", "--init", "--config"])
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    failure(
+        attempt(&blocked.join("settings.toml")),
+        &["create configuration directory", "blocked"],
+    );
+
+    let link = dir.0.join("link.toml");
+    let target = dir.0.join("absent.toml");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    failure(attempt(&link), &["already exists", "link.toml"]);
+    assert_eq!(fs::read_link(link).unwrap(), target);
+    assert!(!target.exists());
+}
+
+#[test]
+fn generation_rejects_conflicting_flags_without_writing() {
+    let dir = TestDir::new();
+    failure(
+        dir.cli()
+            .args(["config", "--init", "--resolved"])
+            .output()
+            .unwrap(),
+        &["specify only one of"],
+    );
+    failure(
+        dir.cli()
+            .args(["config", "--init", "--channels", "2"])
+            .output()
+            .unwrap(),
+        &["unexpected argument", "--channels"],
+    );
+    assert!(!dir.0.join(".config").exists());
+}

@@ -16,6 +16,7 @@ const USAGE: &str =
        voxd transcribe [--model <ggml-file>] [--language <auto|code>]
                        [--threads <count>] [--translate | --no-translate] <audio.wav>
        voxd config --resolved [capture options]
+       voxd config [--init | --print-default] [--config <path>]
        Use --config <path> before or after an audio command to select a TOML file.
        VOXD_ASR_MODEL supplies the default model path.
 
@@ -47,7 +48,7 @@ fn main() -> ExitCode {
         option.to_str(),
         Some("devices" | "config" | "capture" | "listen" | "transcribe")
     ) {
-        let (args, resolved) =
+        let (args, mode) =
             match config::file::command_args(args, &mut config_path, option == "config") {
                 Ok(args) => args,
                 Err(err) => return report_result(Err(err)),
@@ -61,7 +62,7 @@ fn main() -> ExitCode {
             option,
             args.into_iter(),
             config_path.as_deref(),
-            resolved,
+            mode,
         ));
     }
     if option != "config" && option != "capture" {
@@ -100,14 +101,34 @@ fn unexpected_argument(arg: &OsStr) -> ExitCode {
 #[cfg(target_os = "linux")]
 fn run_audio_command(
     command: &OsStr,
-    args: impl Iterator<Item = std::ffi::OsString>,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
     path: Option<&std::path::Path>,
-    resolved: bool,
+    mode: config::file::ConfigMode,
 ) -> Result<(), String> {
-    let file = config::file::File::load(path)?;
-    if resolved {
-        use std::io::Write;
+    use config::file::{self, ConfigMode};
+    use std::io::Write;
 
+    if matches!(mode, ConfigMode::Init | ConfigMode::PrintDefault) {
+        if let Some(arg) = args.next() {
+            return Err(format!(
+                "unexpected argument {arg:?} for configuration generation"
+            ));
+        }
+        return match mode {
+            ConfigMode::Init => {
+                let path = file::init(path)?;
+                writeln!(
+                    std::io::stdout(),
+                    "Created configuration {}",
+                    path.display()
+                )
+            }
+            _ => write!(std::io::stdout(), "{}", file::default_toml()?),
+        }
+        .map_err(|err| err.to_string());
+    }
+    let file = config::file::File::load(path)?;
+    if matches!(mode, ConfigMode::Resolved) {
         let report = config::inspect_resolved(args, &file, |key| env::var_os(key))?;
         return writeln!(std::io::stdout(), "{report}").map_err(|err| err.to_string());
     }
