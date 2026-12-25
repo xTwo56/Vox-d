@@ -21,7 +21,7 @@ fn help_matches_running_without_arguments() {
     assert!(default.status.success());
     let usage = String::from_utf8(help.stdout.clone()).expect("help is UTF-8");
     assert!(usage.starts_with(
-        "Usage: voxd [--help | --version | devices | config | capture | listen | transcribe]\n"
+        "Usage: voxd [--help | --version | devices | config | capture | listen | daemon | transcribe]\n"
     ));
     for option in ["--device", "--sample-rate", "--channels", "--sample-format"] {
         assert!(usage.contains(option));
@@ -226,4 +226,37 @@ fn listen_validates_capture_settings_before_model_startup() {
         "{stderr}"
     );
     assert!(!stderr.contains("ASR startup"), "{stderr}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_validates_before_startup_and_reports_model_failure_without_capture() {
+    let invalid = cli()
+        .args(["daemon", "--model", "Cargo.toml", "--channels", "0"])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        stderr.contains("invalid channel count") && !stderr.contains("state="),
+        "{stderr}"
+    );
+
+    let failure = cli()
+        .env("VOXD_ASR_MODEL", "Cargo.toml")
+        .args(["daemon", "--language", "en", "--device", "pulse:absent"])
+        .output()
+        .unwrap();
+    assert!(!failure.status.success());
+    assert!(failure.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&failure.stderr);
+    assert!(stderr.contains("checksum mismatch"), "{stderr}");
+    assert_eq!(
+        stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("state="))
+            .collect::<Vec<_>>(),
+        ["Starting", "Stopping", "Failed"]
+    );
 }

@@ -13,6 +13,7 @@ use voxd::{
     asr::worker::{Live, Worker},
     chunk::CHUNK_SAMPLES,
     pipeline::{self, AudioPipeline, Delivery},
+    runtime::{self, Lifecycle, Mode},
     segmentation::{CaptureEnd, CompletedSegment, Segmenter, Termination},
     vad::Detector,
 };
@@ -22,31 +23,43 @@ fn handle_interrupt(stop: &Arc<AtomicBool>) -> Result<(), String> {
     ctrlc::set_handler(move || stop.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())
 }
 
-pub fn listen(
+pub fn continuous(
+    mode: Mode,
     source: Source,
     asr: Asr,
     settings: InferenceWorker,
     processing: Processing,
 ) -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
-    handle_interrupt(&stop)?;
-    let worker = Worker::start(asr.model, asr.decoding, settings.capacity)
-        .map_err(|e| format!("ASR startup failed: {e:?}"))?;
-    if stop.load(Ordering::Relaxed) {
-        return worker
-            .shutdown(drop)
-            .map_err(|e| format!("ASR shutdown: {e:?}"));
+    // Install shutdown handlers before publishing Starting. Only daemon
+    // sessions opt into SIGTERM, leaving the existing CLI signal policy intact.
+    if mode == Mode::Daemon {
+        use signal_hook::{
+            consts::{SIGINT, SIGTERM},
+            flag,
+        };
+        for signal in [SIGINT, SIGTERM] {
+            flag::register(signal, Arc::clone(&stop))
+                .map_err(|err| format!("install signal handler: {err}"))?;
+        }
+    } else {
+        handle_interrupt(&stop)?;
     }
-    writeln!(io::stderr(), "ASR ready").map_err(|e| e.to_string())?;
-    // Live transcription cancels cooperatively and joins its threads.
-    worker.listen_with(
+    runtime::run(
+        mode,
+        &stop,
         settings.drain,
-        |live| {
+        || {
+            Worker::start(asr.model, asr.decoding, settings.capacity)
+                .map_err(|e| format!("ASR startup failed: {e:?}"))
+        },
+        |live, lifecycle| {
+            writeln!(io::stderr(), "ASR ready").map_err(|e| e.to_string())?;
             execute(
                 Audio::Capture(source, processing),
                 &stop,
                 &|| {},
-                Some(live),
+                Some((live, lifecycle)),
             )
         },
         io::stdout(),
@@ -97,7 +110,7 @@ fn execute(
     audio: Audio,
     stop: &AtomicBool,
     heartbeat: &dyn Fn(),
-    live: Option<&mut Live<'_>>,
+    live: Option<(&mut Live<'_>, &mut Lifecycle<'_>)>,
 ) -> Result<(), String> {
     gst::init().map_err(|e| format!("GStreamer initialization failed: {e}"))?;
     if gst::version() < (1, 28, 0, 0) {
@@ -260,13 +273,13 @@ fn list(inputs: &[Microphone]) -> io::Result<()> {
     Ok(())
 }
 
-struct Session<'a, 'b> {
-    live: Option<&'a mut Live<'b>>,
+struct Session<'a, 'b, 'c> {
+    live: Option<(&'a mut Live<'b>, &'a mut Lifecycle<'c>)>,
     diagnostics: &'a mut dyn Write,
     stop: &'a AtomicBool,
 }
 
-impl Session<'_, '_> {
+impl Session<'_, '_, '_> {
     fn complete(
         &mut self,
         completed: CompletedSegment,
@@ -275,7 +288,7 @@ impl Session<'_, '_> {
         if let Some(stats) = stats {
             stats.observe(&completed);
         }
-        if let Some(live) = &mut self.live {
+        if let Some((live, _)) = &mut self.live {
             live.submit(completed)?;
         }
         Ok(())
@@ -289,7 +302,7 @@ fn capture(
     id: &str,
     heartbeat: &dyn Fn(),
     processing: Processing,
-    mut session: Session<'_, '_>,
+    mut session: Session<'_, '_, '_>,
 ) -> Result<(), String> {
     heartbeat();
     let start = Instant::now();
@@ -311,10 +324,13 @@ fn capture(
     let result = (|| -> Result<CaptureEnd, String> {
         stream.start()?;
         loop {
-            if let Some(live) = &session.live {
+            if let Some((live, _)) = &session.live {
                 live.check()?;
             }
             if session.stop.load(Ordering::Relaxed) && shutdown.is_none() {
+                if let Some((_, lifecycle)) = &mut session.live {
+                    lifecycle.stopping();
+                }
                 shutdown = Some(Instant::now());
                 stream.finish()?;
             }
@@ -360,6 +376,10 @@ fn capture(
                             start.elapsed().as_millis()
                         )
                         .map_err(|e| e.to_string())?;
+                        if let Some((live, lifecycle)) = &mut session.live {
+                            live.check()?;
+                            lifecycle.ready();
+                        }
                     }
                     if let Some(completed) = segmenter.push(classified) {
                         session.complete(completed, &mut segment_stats)?;
@@ -395,6 +415,9 @@ fn capture(
             }
         }
     })();
+    if let Some((_, lifecycle)) = &mut session.live {
+        lifecycle.stopping();
+    }
     let reason = result.as_ref().copied().unwrap_or(CaptureEnd::Failure);
     let flushed = segmenter
         .end_capture(reason)

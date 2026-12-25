@@ -541,3 +541,141 @@ fn blank_result_never_reaches_a_closed_output_pipe() {
         )
         .unwrap();
 }
+
+mod lifecycle {
+    use super::*;
+    use crate::runtime::{self, Mode};
+    use std::sync::atomic::AtomicBool;
+
+    fn backend() -> Result<Worker, String> {
+        Worker::spawn(Capacity::default(), || {
+            Ok(|segment: &Segment| {
+                let mut result = transcript(segment);
+                result.text = "private words".into();
+                Ok(result)
+            })
+        })
+        .map_err(|err| format!("{err:?}"))
+    }
+
+    #[test]
+    fn daemon_drains_without_exposing_transcripts_and_listen_keeps_fifo() {
+        for mode in [Mode::Daemon, Mode::Listen] {
+            let (log, messages) = channel();
+            let mut output = Vec::new();
+            let stop = AtomicBool::new(false);
+            runtime::run(
+                mode,
+                &stop,
+                stats(),
+                backend,
+                |live, lifecycle| {
+                    live.check()?;
+                    lifecycle.ready();
+                    lifecycle.ready();
+                    live.submit(done(1))?;
+                    stop.store(true, Relaxed);
+                    lifecycle.stopping();
+                    lifecycle.ready();
+                    live.submit(done(2))
+                },
+                &mut output,
+                |msg| log.send(msg.to_owned()).unwrap(),
+            )
+            .unwrap();
+            let messages: Vec<_> = messages.try_iter().collect();
+            assert!(
+                messages
+                    .iter()
+                    .any(|msg| msg.contains("submitted=2 completed=2"))
+            );
+            assert!(messages.iter().all(|msg| !msg.contains("private words")));
+            let states: Vec<_> = messages
+                .iter()
+                .filter_map(|msg| msg.strip_prefix("state="))
+                .collect();
+            if mode == Mode::Daemon {
+                assert!(output.is_empty());
+                assert_eq!(states, ["Starting", "Running", "Stopping", "Stopped"]);
+                assert_eq!(messages.last().unwrap(), "state=Stopped");
+            } else {
+                assert!(states.is_empty());
+                let text = String::from_utf8(output).unwrap();
+                let lines: Vec<_> = text.lines().collect();
+                assert_eq!(lines.len(), 2);
+                assert!(lines[0].starts_with("[id=1 ") && lines[1].starts_with("[id=2 "));
+                assert!(lines.iter().all(|line| line.ends_with("private words")));
+            }
+        }
+    }
+
+    #[test]
+    fn capture_failure_joins_backend_before_failed_even_during_startup() {
+        for ready in [false, true] {
+            let (log, messages) = channel();
+            let (held, released) = channel::<()>();
+            let error = runtime::run(
+                Mode::Daemon,
+                &AtomicBool::new(false),
+                Drain::default(),
+                || {
+                    Worker::spawn(Capacity::default(), move || {
+                        Ok(move |segment: &Segment| {
+                            let _guard = &held;
+                            Ok(transcript(segment))
+                        })
+                    })
+                    .map_err(|err| format!("{err:?}"))
+                },
+                |live, lifecycle| {
+                    if ready {
+                        lifecycle.ready();
+                        live.submit(done(1))?;
+                    }
+                    Err("capture failed".into())
+                },
+                io::sink(),
+                |msg| log.send(msg.to_owned()).unwrap(),
+            )
+            .unwrap_err();
+            assert_eq!(error, "capture failed");
+            assert_eq!(released.try_recv(), Err(TryRecvError::Disconnected));
+            let messages: Vec<_> = messages.try_iter().collect();
+            let states: Vec<_> = messages
+                .iter()
+                .filter_map(|msg| msg.strip_prefix("state="))
+                .collect();
+            if ready {
+                assert_eq!(states, ["Starting", "Running", "Stopping", "Failed"]);
+                assert!(messages.iter().any(|msg| msg.contains("id=1 inference=")));
+            } else {
+                assert_eq!(states, ["Starting", "Stopping", "Failed"]);
+            }
+            assert_eq!(messages.last().unwrap(), "state=Failed");
+        }
+    }
+
+    #[test]
+    fn interrupted_startup_skips_capture_and_drains_worker() {
+        let stop = AtomicBool::new(false);
+        let (log, messages) = channel();
+        runtime::run(
+            Mode::Daemon,
+            &stop,
+            Drain::default(),
+            || {
+                let worker = backend()?;
+                stop.store(true, Relaxed);
+                Ok(worker)
+            },
+            |_, _| panic!("capture must not start"),
+            io::sink(),
+            |msg| log.send(msg.to_owned()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            messages.try_iter().collect::<Vec<_>>(),
+            ["state=Starting", "state=Stopping", "state=Stopped"]
+        );
+    }
+}

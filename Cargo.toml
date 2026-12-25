@@ -9,6 +9,7 @@ ctrlc = "3.4"
 gst = { package = "gstreamer", version = "0.24.4", features = ["v1_28"] }
 gst-app = { package = "gstreamer-app", version = "0.24.4", features = ["v1_28"] }
 serde = { version = "1", features = ["derive"] }
+signal-hook = { version = "0.3", default-features = false }
 toml = "1"
 webrtc-vad = "0.4.0"
 whisper-rs = "0.16.0"

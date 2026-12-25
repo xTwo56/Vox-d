@@ -6,10 +6,12 @@ mod config;
 mod devices;
 
 const USAGE: &str =
-    "Usage: voxd [--help | --version | devices | config | capture | listen | transcribe]
+    "Usage: voxd [--help | --version | devices | config | capture | listen | daemon | transcribe]
        voxd <config|capture> [--device <id>] [--sample-rate <hz>] [--channels <count>]
                    [--sample-format <format>]
 
+       voxd daemon [listen options]
+                   Run in the foreground and discard transcripts.
        voxd listen [--device <id>] [--sample-rate <hz>] [--channels <count>]
                    [--sample-format <format>] [--model <ggml-file>]
                    [--language <auto|code>] [--threads <count>] [--translate | --no-translate]
@@ -46,7 +48,7 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     if matches!(
         option.to_str(),
-        Some("devices" | "config" | "capture" | "listen" | "transcribe")
+        Some("devices" | "config" | "capture" | "listen" | "daemon" | "transcribe")
     ) {
         let (args, mode) =
             match config::file::command_args(args, &mut config_path, option == "config") {
@@ -132,10 +134,13 @@ fn run_audio_command(
         let report = config::inspect_resolved(args, &file, |key| env::var_os(key))?;
         return writeln!(std::io::stdout(), "{report}").map_err(|err| err.to_string());
     }
-    let settings = if command == "listen" || command == "transcribe" {
-        config::recognition(args, command == "listen", &file, |key| env::var_os(key))?
-    } else {
-        config::Config::audio(command, args, &file, |key| env::var_os(key))?
+    use voxd::runtime::Mode;
+    let lookup = |key: &str| env::var_os(key);
+    let settings = match command.to_str() {
+        Some("listen") => config::recognition(args, Some(Mode::Listen), &file, lookup)?,
+        Some("daemon") => config::recognition(args, Some(Mode::Daemon), &file, lookup)?,
+        Some("transcribe") => config::recognition(args, None, &file, lookup)?,
+        _ => config::Config::audio(command, args, &file, lookup)?,
     };
     run(settings)
 }
@@ -148,12 +153,13 @@ fn run(config: config::Config) -> Result<(), String> {
 
     let (input, asr) = match config {
         Config::Audio { command, watchdog } => return devices::run(command, watchdog),
-        Config::Listen {
+        Config::Continuous {
+            mode,
             source,
             asr,
             worker,
             processing,
-        } => return devices::listen(source, asr, worker, processing),
+        } => return devices::continuous(mode, source, asr, worker, processing),
         Config::Transcribe { input, asr } => (input, asr),
     };
     let engine = Recognizer::load_with_config(&asr.model, asr.decoding)?;

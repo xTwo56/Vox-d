@@ -3,6 +3,7 @@
 pub mod asr;
 pub mod chunk;
 pub mod pipeline;
+pub mod runtime;
 pub mod segmentation;
 pub mod vad;
 

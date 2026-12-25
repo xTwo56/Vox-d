@@ -11,6 +11,7 @@ use voxd::{
         self,
         worker::{Capacity, Drain},
     },
+    runtime::Mode,
     segmentation,
     vad::Sensitivity,
 };
@@ -22,7 +23,8 @@ pub(super) enum Config {
         command: Audio,
         watchdog: Watchdog,
     },
-    Listen {
+    Continuous {
+        mode: Mode,
         source: Source,
         asr: Asr,
         worker: InferenceWorker,
@@ -586,7 +588,7 @@ fn parse_threads(raw: &OsStr, key: &str) -> Result<i32, String> {
 
 pub(super) fn recognition(
     mut args: impl Iterator<Item = OsString>,
-    listen: bool,
+    mode: Option<Mode>,
     file: &file::File,
     mut lookup: impl FnMut(&str) -> Option<OsString>,
 ) -> Result<Config, String> {
@@ -604,7 +606,9 @@ pub(super) fn recognition(
                 }
                 continue;
             }
-            Some("--device" | "--channels" | "--sample-rate" | "--sample-format") if listen => {
+            Some("--device" | "--channels" | "--sample-rate" | "--sample-format")
+                if mode.is_some() =>
+            {
                 let value = args
                     .next()
                     .filter(|v| !v.as_encoded_bytes().starts_with(b"--"))
@@ -612,7 +616,14 @@ pub(super) fn recognition(
                 audio.extend([arg, value]);
                 continue;
             }
-            _ if listen => return Err(format!("unexpected listen argument {arg:?}")),
+            _ if mode.is_some() => {
+                let command = if mode == Some(Mode::Daemon) {
+                    "daemon"
+                } else {
+                    "listen"
+                };
+                return Err(format!("unexpected {command} argument {arg:?}"));
+            }
             _ if !arg.as_encoded_bytes().starts_with(b"-") && input.is_none() => {
                 input = Some(PathBuf::from(arg));
                 continue;
@@ -634,7 +645,7 @@ pub(super) fn recognition(
                 })?,
         );
     }
-    if !listen && input.is_none() {
+    if mode.is_none() && input.is_none() {
         return Err("transcribe requires a local WAV file".into());
     }
     let (model, decoding) = overrides.resolve(&file.asr, &mut lookup)?;
@@ -642,17 +653,21 @@ pub(super) fn recognition(
         model: model.ok_or("provide --model or set VOXD_ASR_MODEL or [asr].model")?,
         decoding,
     };
-    if let Some(input) = input {
-        Ok(Config::Transcribe { input, asr })
-    } else {
+    if let Some(mode) = mode {
         let source = Source::parse(audio.into_iter())?.with_file(&file.capture)?;
         let worker = worker(&file.worker, &mut lookup)?;
         let processing = Processing::resolve(file, lookup)?;
-        Ok(Config::Listen {
+        Ok(Config::Continuous {
+            mode,
             source,
             asr,
             worker,
             processing,
+        })
+    } else {
+        Ok(Config::Transcribe {
+            input: input.expect("WAV input validated above"),
+            asr,
         })
     }
 }
@@ -786,7 +801,7 @@ mod tests {
     fn recognition_resolves_only_settings_used_by_the_command() {
         let Config::Transcribe { input, asr } = recognition(
             args(&["speech.wav"]),
-            false,
+            None,
             &file::File::default(),
             |key| match key {
                 "VOXD_ASR_MODEL" => Some("env.bin".into()),
@@ -801,7 +816,7 @@ mod tests {
         assert_eq!(asr.model, PathBuf::from("env.bin"));
         assert_eq!(asr.decoding, asr::Config::default());
 
-        let Config::Listen {
+        let Config::Continuous {
             source,
             asr,
             worker,
@@ -818,7 +833,7 @@ mod tests {
                 "2",
                 "--translate",
             ]),
-            true,
+            Some(Mode::Listen),
             &file::File::default(),
             |key| match key {
                 "VOXD_ASR_DRAIN_MS" => Some("125".into()),
@@ -923,17 +938,22 @@ mod tests {
         assert!(!processing.diagnostics.vad_stats);
         assert!(!processing.diagnostics.segment_stats);
 
-        let Config::Listen {
+        let Config::Continuous {
             source,
             asr,
             worker,
             ..
-        } = recognition(args(&["--threads", "4"]), true, &file, |key| match key {
-            "VOXD_ASR_MODEL" => Some("env.bin".into()),
-            "VOXD_ASR_THREADS" => panic!("CLI threads must override environment"),
-            "VOXD_ASR_DRAIN_MS" => Some("250".into()),
-            _ => None,
-        })
+        } = recognition(
+            args(&["--threads", "4"]),
+            Some(Mode::Listen),
+            &file,
+            |key| match key {
+                "VOXD_ASR_MODEL" => Some("env.bin".into()),
+                "VOXD_ASR_THREADS" => panic!("CLI threads must override environment"),
+                "VOXD_ASR_DRAIN_MS" => Some("250".into()),
+                _ => None,
+            },
+        )
         .unwrap()
         else {
             panic!("expected listen");
@@ -950,9 +970,11 @@ mod tests {
         let file = toml::from_str("[vad]\nmode = 4\n[asr]\nmodel = 'file.bin'").unwrap();
         let result = Config::audio(OsStr::new("capture"), args(&[]), &file, |_| None);
         assert!(matches!(result, Err(message) if message.contains("[vad].mode")));
-        assert!(recognition(args(&["speech.wav"]), false, &file, |_| None).is_ok());
-        assert!(matches!(recognition(args(&[]), true, &file, |_| None),
-            Err(message) if message.contains("[vad].mode")));
+        assert!(recognition(args(&["speech.wav"]), None, &file, |_| None).is_ok());
+        assert!(
+            matches!(recognition(args(&[]), Some(Mode::Listen), &file, |_| None),
+            Err(message) if message.contains("[vad].mode"))
+        );
 
         let file = toml::from_str("[segmentation]\nsilence_ms = 601").unwrap();
         let result = Processing::resolve(&file, |_| None);
@@ -968,7 +990,7 @@ mod tests {
     fn explicit_cli_false_overrides_environment_and_file_translation() {
         let file = toml::from_str("[asr]\nmodel = 'file.bin'\ntranslate = true").unwrap();
         let resolve = |options: &[&str]| {
-            recognition(args(options), false, &file, |key| {
+            recognition(args(options), None, &file, |key| {
                 (key == "VOXD_ASR_TRANSLATE").then(|| "1".into())
             })
         };
