@@ -2,7 +2,6 @@ use serde::Deserialize;
 use std::{
     ffi::OsString,
     fs, io,
-    num::{NonZeroU16, NonZeroU32},
     path::{Path, PathBuf},
 };
 
@@ -23,27 +22,27 @@ pub(crate) struct File {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Capture {
     pub device: Option<String>,
-    pub sample_rate: Option<NonZeroU32>,
-    pub channels: Option<NonZeroU16>,
+    pub sample_rate: Option<i64>,
+    pub channels: Option<i64>,
     pub sample_format: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Vad {
-    pub mode: Option<u8>,
+    pub mode: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Segmentation {
-    pub pre_roll_ms: Option<u64>,
-    pub onset_window_ms: Option<u64>,
-    pub onset_votes: Option<u64>,
-    pub max_ms: Option<u64>,
-    pub silence_ms: Option<u64>,
-    pub min_speech_ms: Option<u64>,
-    pub padding_ms: Option<u64>,
+    pub pre_roll_ms: Option<i64>,
+    pub onset_window_ms: Option<i64>,
+    pub onset_votes: Option<i64>,
+    pub max_ms: Option<i64>,
+    pub silence_ms: Option<i64>,
+    pub min_speech_ms: Option<i64>,
+    pub padding_ms: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -51,14 +50,14 @@ pub(crate) struct Segmentation {
 pub(crate) struct Asr {
     pub model: Option<PathBuf>,
     pub language: Option<String>,
-    pub threads: Option<i32>,
+    pub threads: Option<i64>,
     pub translate: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Worker {
-    pub drain_ms: Option<u32>,
+    pub drain_ms: Option<i64>,
     pub stats: Option<bool>,
 }
 
@@ -114,11 +113,18 @@ pub(crate) fn take_path(
 pub(crate) fn command_args(
     mut args: impl Iterator<Item = OsString>,
     path: &mut Option<PathBuf>,
-) -> Result<Vec<OsString>, String> {
+    allow_resolved: bool,
+) -> Result<(Vec<OsString>, bool), String> {
     let mut remaining = Vec::new();
+    let mut resolved = false;
     while let Some(arg) = args.next() {
         if arg == "--config" {
             take_path(path, &mut args)?;
+        } else if allow_resolved && arg == "--resolved" {
+            if resolved {
+                return Err("duplicate option --resolved".into());
+            }
+            resolved = true;
         } else {
             let takes_value = matches!(
                 arg.to_str(),
@@ -140,5 +146,5 @@ pub(crate) fn command_args(
             }
         }
     }
-    Ok(remaining)
+    Ok((remaining, resolved))
 }

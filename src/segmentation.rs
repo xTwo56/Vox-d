@@ -45,39 +45,79 @@ impl Config {
         minimum_speech: Duration,
         trailing_padding: Duration,
     ) -> Result<Self, &'static str> {
-        if limit > STORAGE_BOUND || pre_roll > limit || window > limit - pre_roll {
-            return Err("pre-roll and window must fit the segment limit of at most 300 s");
+        if limit > STORAGE_BOUND {
+            return Err("segment limit (max_ms) must be at most 300 s");
         }
-        if endpoint_silence.is_zero()
-            || endpoint_silence > limit
-            || trailing_padding > endpoint_silence
-        {
-            return Err(
-                "endpoint silence must be positive, fit the limit and cover trailing padding",
-            );
+        if pre_roll > limit || window > limit - pre_roll {
+            return Err("pre-roll and window (pre_roll_ms + onset_window_ms) must fit max_ms");
+        }
+        if endpoint_silence.is_zero() || endpoint_silence > limit {
+            return Err("endpoint silence (silence_ms) must be positive and fit max_ms");
+        }
+        if trailing_padding > endpoint_silence {
+            return Err("trailing padding (padding_ms) must fit endpoint silence (silence_ms)");
         }
         if minimum_speech.is_zero() || minimum_speech > limit - pre_roll {
-            return Err("minimum speech must be positive and fit after pre-roll");
+            return Err("minimum speech (min_speech_ms) must be positive and fit after pre-roll");
         }
-        let frames = |duration: Duration| {
+        for (duration, error) in [
+            (
+                pre_roll,
+                "durations must be multiples of 20 ms (pre_roll_ms)",
+            ),
+            (
+                window,
+                "durations must be multiples of 20 ms (onset_window_ms)",
+            ),
+            (limit, "durations must be multiples of 20 ms (max_ms)"),
+            (
+                endpoint_silence,
+                "durations must be multiples of 20 ms (silence_ms)",
+            ),
+            (
+                minimum_speech,
+                "durations must be multiples of 20 ms (min_speech_ms)",
+            ),
+            (
+                trailing_padding,
+                "durations must be multiples of 20 ms (padding_ms)",
+            ),
+        ] {
             if !duration.as_nanos().is_multiple_of(FRAME.as_nanos()) {
-                return Err("durations must be multiples of 20 ms");
+                return Err(error);
             }
-            Ok((duration.as_nanos() / FRAME.as_nanos()) as usize)
-        };
-        let window = frames(window)?;
+        }
+        let frames = |duration: Duration| (duration.as_nanos() / FRAME.as_nanos()) as usize;
+        let window = frames(window);
         if !(1..=window).contains(&required) {
-            return Err("required positives must be between one and the window frame count");
+            return Err("onset_votes must be between one and the onset_window_ms frame count");
         }
         Ok(Self {
-            pre_roll: frames(pre_roll)?,
+            pre_roll: frames(pre_roll),
             window,
             required,
-            limit: frames(limit)?,
-            silence: frames(endpoint_silence)?,
-            minimum: frames(minimum_speech)?,
-            padding: frames(trailing_padding)?,
+            limit: frames(limit),
+            silence: frames(endpoint_silence),
+            minimum: frames(minimum_speech),
+            padding: frames(trailing_padding),
         })
+    }
+}
+
+impl std::fmt::Display for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ms = |frames: usize| frames as u128 * FRAME.as_millis();
+        write!(
+            f,
+            "pre_roll_ms={} onset_window_ms={} onset_votes={} max_ms={} silence_ms={} min_speech_ms={} padding_ms={}",
+            ms(self.pre_roll),
+            ms(self.window),
+            self.required,
+            ms(self.limit),
+            ms(self.silence),
+            ms(self.minimum),
+            ms(self.padding),
+        )
     }
 }
 

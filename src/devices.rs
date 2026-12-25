@@ -26,7 +26,7 @@ pub fn listen(
     source: Source,
     asr: Asr,
     settings: InferenceWorker,
-    resolve_processing: impl FnOnce() -> Result<Processing, String>,
+    processing: Processing,
 ) -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
     handle_interrupt(&stop)?;
@@ -42,7 +42,6 @@ pub fn listen(
     worker.listen_with(
         settings.drain,
         |live| {
-            let processing = resolve_processing()?;
             execute(
                 Audio::Capture(source, processing),
                 &stop,
@@ -112,7 +111,7 @@ fn execute(
         Audio::Capture(source, processing) => (source, Some(processing)),
     };
     let mic = select(&inputs, options.device.as_deref())?;
-    let requested = options.overrides.caps()?;
+    let requested = options.overrides.caps();
     if mic
         .caps
         .as_ref()
@@ -141,7 +140,7 @@ fn execute(
     let Some(processing) = processing else {
         return writeln!(
             io::stdout(),
-            "Negotiated source: unavailable until capture starts"
+            "Negotiated source: unavailable until capture starts\nResolved capture configuration: {options}"
         )
         .map_err(|e| e.to_string());
     };
@@ -648,18 +647,20 @@ mod tests {
             "f32",
         ]);
         assert_eq!(options.device.as_deref(), Some("usb"));
-        let caps = options.overrides.caps().unwrap();
+        let caps = options.overrides.caps();
         let s = caps.structure(0).unwrap();
         assert_eq!(s.get::<i32>("channels").unwrap(), 2);
         assert_eq!(s.get::<i32>("rate").unwrap(), 48000);
         assert_eq!(s.get::<String>("format").unwrap(), "F32LE");
-        let partial = parse(&["--channels", "1"]).overrides.caps().unwrap();
+        let partial = parse(&["--channels", "1"]).overrides.caps();
         assert!(!partial.structure(0).unwrap().has_field("rate"));
         assert!(
-            parse(&["--sample-rate", "4294967295"])
-                .overrides
-                .caps()
-                .is_err()
+            Source::parse(
+                ["--sample-rate", "4294967295"]
+                    .map(OsString::from)
+                    .into_iter()
+            )
+            .is_err()
         );
     }
 }

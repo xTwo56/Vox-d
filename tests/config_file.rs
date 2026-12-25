@@ -182,3 +182,133 @@ fn errors_identify_missing_files_syntax_unknown_keys_and_types() {
             .success()
     );
 }
+
+#[test]
+fn resolved_config_shows_effective_values_without_audio_or_a_model() {
+    let dir = TestDir::new();
+    dir.write(
+        ".config/voxd/config.toml",
+        r#"
+        [capture]
+        sample_rate = 48000
+        channels = 0
+        [vad]
+        mode = 3
+        [segmentation]
+        padding_ms = 0
+        [asr]
+        model = "missing.bin"
+        language = "fr"
+        translate = true
+        [worker]
+        drain_ms = 800
+        stats = true
+        [diagnostics]
+        audio_levels = true
+        "#,
+    );
+    let output = dir
+        .cli()
+        .env("VOXD_VAD_MODE", "0")
+        .env("VOXD_ASR_DRAIN_MS", "0")
+        .env("VOXD_ASR_STATS", "0")
+        .env("VOXD_ASR_TRANSLATE", "0")
+        .env("VOXD_AUDIO_LEVELS", "0")
+        .args([
+            "config",
+            "--channels",
+            "2",
+            "--sample-rate",
+            "2147483648",
+            "--resolved",
+            "--sample-rate",
+            "44100",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(output.stderr.is_empty());
+    let report = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "Resolved configuration",
+        "device=default sample_rate=44100 channels=2 sample_format=auto",
+        "vad: mode=Quality",
+        "padding_ms=0",
+        "model=\"missing.bin\" language=fr threads=native default translate=false",
+        "worker: drain_ms=0 stats=false",
+        "diagnostics: audio_levels=false",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
+    failure(
+        dir.cli().args(["config", "--resolved"]).output().unwrap(),
+        &["[capture].channels", "invalid channel count"],
+    );
+}
+
+#[test]
+fn rejects_invalid_effective_values_and_cross_field_constraints() {
+    let dir = TestDir::new();
+    for (contents, args, diagnostic) in [
+        (
+            "[capture]\nsample_rate = 2147483648",
+            &["config"][..],
+            "[capture].sample_rate: invalid sample rate",
+        ),
+        (
+            "[segmentation]\nonset_window_ms = 40",
+            &["capture"][..],
+            "onset_votes must be between one and the onset_window_ms frame count",
+        ),
+        (
+            "[segmentation]\nmax_ms = 300020",
+            &["capture"][..],
+            "max_ms) must be at most 300 s",
+        ),
+        (
+            "[segmentation]\npadding_ms = 700",
+            &["config", "--resolved"][..],
+            "padding_ms) must fit endpoint silence (silence_ms)",
+        ),
+        (
+            "[asr]\nmodel = 'missing.bin'\nthreads = 0",
+            &["transcribe", "speech.wav"][..],
+            "[asr].threads: ASR thread count",
+        ),
+        (
+            "[asr]\nmodel = 'missing.bin'\n[worker]\ndrain_ms = -1",
+            &["listen"][..],
+            "[worker].drain_ms must be a non-negative",
+        ),
+    ] {
+        dir.write(".config/voxd/config.toml", contents);
+        failure(dir.cli().args(args).output().unwrap(), &[diagnostic]);
+    }
+}
+
+#[test]
+fn command_scopes_and_override_failures_are_preserved() {
+    let dir = TestDir::new();
+    dir.write(
+        ".config/voxd/config.toml",
+        "[asr]\nmodel = 'missing.bin'\n[worker]\ndrain_ms = -1\n[capture]\nchannels = -1",
+    );
+    failure(transcribe(&mut dir.cli()), &["open model", "missing.bin"]);
+    failure(
+        dir.cli().arg("listen").output().unwrap(),
+        &["[capture].channels"],
+    );
+    failure(
+        transcribe(dir.cli().env("VOXD_ASR_THREADS", "0")),
+        &["VOXD_ASR_THREADS: ASR thread count"],
+    );
+    failure(
+        dir.cli()
+            .env("VOXD_SEGMENT_STATS", "yes")
+            .arg("capture")
+            .args(["--channels", "1"])
+            .output()
+            .unwrap(),
+        &["VOXD_SEGMENT_STATS must be 0 or 1"],
+    );
+}

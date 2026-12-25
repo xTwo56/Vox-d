@@ -70,11 +70,7 @@ impl Config {
         threads: Option<i32>,
         translate: Option<bool>,
     ) -> Result<Self, String> {
-        let mut config = Self::default();
-        // GGML_MAX_N_THREADS in the bundled ggml.h.
-        if threads.is_some_and(|n| !(1..=512).contains(&n)) {
-            return Err("ASR thread count must be between 1 and 512".into());
-        }
+        let mut config = Self::default().with_thread_count(threads)?;
         if let Some(language) = language.filter(|code| !code.eq_ignore_ascii_case("auto")) {
             let id = (0..LANGUAGE_COUNT)
                 .find(|&id| {
@@ -86,13 +82,20 @@ impl Config {
                 })?;
             config.language = Some(id);
         }
-        if let Some(threads) = threads {
-            config.threads = Some(threads);
-        }
         if let Some(translate) = translate {
             config.translate = translate;
         }
         Ok(config)
+    }
+
+    /// Set an explicit thread count or use the native default.
+    pub fn with_thread_count(mut self, threads: Option<i32>) -> Result<Self, String> {
+        // GGML_MAX_N_THREADS in the bundled ggml.h.
+        if threads.is_some_and(|n| !(1..=512).contains(&n)) {
+            return Err("ASR thread count must be between 1 and 512".into());
+        }
+        self.threads = threads;
+        Ok(self)
     }
 
     fn params(self) -> FullParams<'static, 'static> {
@@ -126,6 +129,21 @@ impl Config {
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
         params
+    }
+}
+
+impl std::fmt::Display for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let language = self
+            .language
+            .and_then(|id| model_language(id as i32))
+            .unwrap_or("auto");
+        write!(f, "language={language} threads=")?;
+        match self.threads {
+            Some(threads) => write!(f, "{threads}")?,
+            None => f.write_str("native default")?,
+        }
+        write!(f, " translate={}", self.translate)
     }
 }
 

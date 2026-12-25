@@ -12,9 +12,10 @@ const USAGE: &str =
 
        voxd listen [--device <id>] [--sample-rate <hz>] [--channels <count>]
                    [--sample-format <format>] [--model <ggml-file>]
-                   [--language <auto|code>] [--threads <count>] [--translate]
+                   [--language <auto|code>] [--threads <count>] [--translate | --no-translate]
        voxd transcribe [--model <ggml-file>] [--language <auto|code>]
-                       [--threads <count>] [--translate] <audio.wav>
+                       [--threads <count>] [--translate | --no-translate] <audio.wav>
+       voxd config --resolved [capture options]
        Use --config <path> before or after an audio command to select a TOML file.
        VOXD_ASR_MODEL supplies the default model path.
 
@@ -46,10 +47,11 @@ fn main() -> ExitCode {
         option.to_str(),
         Some("devices" | "config" | "capture" | "listen" | "transcribe")
     ) {
-        let args = match config::file::command_args(args, &mut config_path) {
-            Ok(args) => args,
-            Err(err) => return report_result(Err(err)),
-        };
+        let (args, resolved) =
+            match config::file::command_args(args, &mut config_path, option == "config") {
+                Ok(args) => args,
+                Err(err) => return report_result(Err(err)),
+            };
         if option == "devices"
             && let Some(arg) = args.first()
         {
@@ -59,6 +61,7 @@ fn main() -> ExitCode {
             option,
             args.into_iter(),
             config_path.as_deref(),
+            resolved,
         ));
     }
     if option != "config" && option != "capture" {
@@ -99,18 +102,25 @@ fn run_audio_command(
     command: &OsStr,
     args: impl Iterator<Item = std::ffi::OsString>,
     path: Option<&std::path::Path>,
+    resolved: bool,
 ) -> Result<(), String> {
     let file = config::file::File::load(path)?;
+    if resolved {
+        use std::io::Write;
+
+        let report = config::inspect_resolved(args, &file, |key| env::var_os(key))?;
+        return writeln!(std::io::stdout(), "{report}").map_err(|err| err.to_string());
+    }
     let settings = if command == "listen" || command == "transcribe" {
         config::recognition(args, command == "listen", &file, |key| env::var_os(key))?
     } else {
         config::Config::audio(command, args, &file, |key| env::var_os(key))?
     };
-    run(settings, &file)
+    run(settings)
 }
 
 #[cfg(target_os = "linux")]
-fn run(config: config::Config, file: &config::file::File) -> Result<(), String> {
+fn run(config: config::Config) -> Result<(), String> {
     use config::Config;
     use std::io::Write;
     use voxd::asr::Recognizer;
@@ -121,11 +131,8 @@ fn run(config: config::Config, file: &config::file::File) -> Result<(), String> 
             source,
             asr,
             worker,
-        } => {
-            return devices::listen(source, asr, worker, || {
-                config::Processing::resolve(file, |key| env::var_os(key))
-            });
-        }
+            processing,
+        } => return devices::listen(source, asr, worker, processing),
         Config::Transcribe { input, asr } => (input, asr),
     };
     let engine = Recognizer::load_with_config(&asr.model, asr.decoding)?;
