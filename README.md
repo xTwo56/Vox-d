@@ -148,6 +148,25 @@ through shutdown. A second daemon using the same directory exits immediately
 with a contention diagnostic. Leave the lock file in place. The OS releases
 the lock when the process exits.
 
+### Daemon lifecycle
+
+The daemon enters `Running` after the first verified audio chunk. Pause and
+resume are internal Rust controls only. There is no CLI or IPC endpoint.
+The capture thread serializes requests and acknowledges repeated requests
+for the current state without reopening or closing the microphone again.
+
+- **Pause** drops unfinished speech and queued audio, requests cancellation
+  of active inference and suppresses late results. The daemon acknowledges
+  `Paused` after releasing the microphone. The model, worker and lock stay
+  live. A capture teardown failure fails the daemon.
+- **Resume** returns to `Starting`, reopens the configured input and verifies
+  negotiation with fresh audio continuity, VAD and segmentation state.
+  A failed attempt reports the cause and leaves the daemon paused until
+  another explicit request.
+- **Shutdown** via SIGINT or SIGTERM works in either state. Running capture
+  flushes eligible speech. Paused shutdown joins the worker without
+  reopening the device. Native calls can delay cancellation and final joins.
+
 ## Roadmap
 
 - **Implemented** — local audio capture, speech detection and transcription.

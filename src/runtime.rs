@@ -1,11 +1,13 @@
-//! One foreground session. Only the capture thread advances the lifecycle.
+//! Foreground runtime. Only the capture thread advances the lifecycle.
 use crate::asr::worker::{Drain, Live, Worker};
 use std::{
     io::{self, Write},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
     },
+    time::Duration,
 };
 
 /// Install once per CLI process, before starting any components. The handler
@@ -22,6 +24,7 @@ pub fn install_stop_handler() -> Result<Arc<AtomicBool>, String> {
 pub enum State {
     Starting,
     Running,
+    Paused,
     Stopping,
     Stopped,
     Failed,
@@ -33,8 +36,45 @@ pub enum Mode {
     Daemon,
 }
 
+type Reply = SyncSender<Result<(), String>>;
+
+enum Request {
+    Pause(Reply),
+    Resume(Reply),
+}
+
+/// Blocking controls for callers outside the capture thread. Each request
+/// has its own acknowledgement. The runtime serializes competing requests.
+#[derive(Clone)]
+pub struct Control(SyncSender<Request>);
+pub struct Requests(Receiver<Request>);
+
+pub fn controls() -> (Control, Requests) {
+    let (tx, rx) = sync_channel(1);
+    (Control(tx), Requests(rx))
+}
+
+impl Control {
+    pub fn pause(&self) -> Result<(), String> {
+        self.request(Request::Pause)
+    }
+
+    pub fn resume(&self) -> Result<(), String> {
+        self.request(Request::Resume)
+    }
+
+    fn request(&self, build: impl FnOnce(Reply) -> Request) -> Result<(), String> {
+        let (tx, rx) = sync_channel(1);
+        self.0.send(build(tx)).map_err(|_| "daemon stopped")?;
+        rx.recv().map_err(|_| "daemon stopped during transition")?
+    }
+}
+
 pub struct Lifecycle<'a> {
     state: State,
+    requests: Option<Requests>,
+    pause: Option<Reply>,
+    resume: Option<Reply>,
     stop: &'a AtomicBool,
     observe: &'a dyn Fn(State),
 }
@@ -58,11 +98,99 @@ impl Lifecycle<'_> {
     pub fn ready(&mut self) {
         if !self.stop_requested() && self.state == State::Starting {
             self.transition(State::Running);
+            if let Some(reply) = self.resume.take() {
+                let _ = reply.send(Ok(()));
+            }
+        }
+    }
+
+    /// Poll once per capture iteration. On true, return from capture
+    /// without EOS or a segment flush, after stopping and releasing input.
+    pub fn pause_requested(&mut self, live: &mut Live<'_>) -> bool {
+        if self.state == State::Running
+            && let Some(requests) = &self.requests
+            && let Ok(request) = requests.0.try_recv()
+        {
+            match request {
+                Request::Resume(reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+                Request::Pause(reply) => {
+                    self.pause = Some(reply);
+                    live.discard_pending();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Keep the same ASR worker while each callback owns a fresh microphone
+    /// session. Only a failed negotiation on resume is recoverable.
+    pub fn daemon_sessions(
+        &mut self,
+        live: &mut Live<'_>,
+        requests: Requests,
+        mut capture: impl FnMut(&mut Live<'_>, &mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.requests = Some(requests);
+        loop {
+            let result = capture(live, self);
+            if let Some(reply) = self.pause.take() {
+                if let Err(error) = result.and_then(|()| live.finish_pause()) {
+                    let _ = reply.send(Err(format!("pause failed: {error}")));
+                    return Err(error);
+                }
+                self.transition(State::Paused);
+                let _ = reply.send(Ok(()));
+            } else if self.stop_requested() {
+                return result;
+            } else if let Some(reply) = self.resume.take() {
+                live.check()?;
+                let error = result
+                    .err()
+                    .unwrap_or_else(|| "capture ended before negotiation".into());
+                self.transition(State::Paused);
+                let _ = reply.send(Err(format!(
+                    "resume failed: {error}. Check the microphone and retry"
+                )));
+            } else {
+                return result;
+            }
+
+            while !self.stop_requested() {
+                live.check()?;
+                let requests = self.requests.as_ref().unwrap();
+                match requests.0.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Request::Pause(reply)) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    Ok(Request::Resume(reply)) => {
+                        self.resume = Some(reply);
+                        self.transition(State::Starting);
+                        break;
+                    }
+                    Err(RecvTimeoutError::Timeout) => (),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        if self.stop_requested() {
+                            return Ok(());
+                        }
+                        return Err("daemon controls disconnected while paused".into());
+                    }
+                }
+            }
+            if self.stop_requested() {
+                return Ok(());
+            }
         }
     }
 
     pub fn stopping(&mut self) {
-        if matches!(self.state, State::Starting | State::Running) {
+        if matches!(self.state, State::Starting | State::Running | State::Paused) {
+            self.requests.take();
+            if let Some(reply) = self.resume.take() {
+                let _ = reply.send(Err("shutdown during resume".into()));
+            }
             self.transition(State::Stopping);
         }
     }
@@ -86,6 +214,9 @@ pub fn run(
     };
     let mut lifecycle = Lifecycle {
         state: State::Starting,
+        requests: None,
+        pause: None,
+        resume: None,
         stop,
         observe: &observe,
     };

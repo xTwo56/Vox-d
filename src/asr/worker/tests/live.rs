@@ -841,3 +841,211 @@ mod lifecycle {
         }
     }
 }
+
+mod pause {
+    use super::*;
+    use crate::runtime::{self, Lifecycle, Mode};
+    use std::sync::atomic::AtomicBool;
+
+    fn until_pause(live: &mut Live<'_>, lifecycle: &mut Lifecycle<'_>) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lifecycle.stop_requested() {
+            if lifecycle.pause_requested(live) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("test control timed out".into());
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    fn backend() -> Result<Worker, String> {
+        Worker::spawn(Capacity::default(), || Ok(|s: &Segment| Ok(transcript(s))))
+            .map_err(|err| format!("{err:?}"))
+    }
+
+    #[test]
+    fn concurrent_requests_retry_failed_negotiation_and_stop_while_paused() {
+        let (control, requests) = runtime::controls();
+        let stop = AtomicBool::new(false);
+        let mic_open = AtomicBool::new(false);
+        let (log, messages) = channel();
+        let mut attempts = 0;
+        thread::scope(|scope| {
+            let daemon = scope.spawn(|| {
+                runtime::run(
+                    Mode::Daemon,
+                    &stop,
+                    stats(),
+                    backend,
+                    |live, lifecycle| {
+                        lifecycle.daemon_sessions(live, requests, |live, lifecycle| {
+                            attempts += 1;
+                            if attempts == 2 {
+                                return Err("no negotiated source caps".into());
+                            }
+                            assert!(!mic_open.swap(true, Relaxed));
+                            lifecycle.ready();
+                            until_pause(live, lifecycle)?;
+                            mic_open.store(false, Relaxed);
+                            Ok(())
+                        })
+                    },
+                    io::sink(),
+                    |line| log.send(line.to_owned()).unwrap(),
+                )
+            });
+            control.resume().unwrap();
+            assert!(mic_open.load(Relaxed));
+            let other = scope.spawn(|| control.pause());
+            control.pause().unwrap();
+            assert!(!mic_open.load(Relaxed));
+            other.join().unwrap().unwrap();
+            let error = control.resume().unwrap_err();
+            assert!(error.contains("no negotiated source caps"), "{error}");
+            control.pause().unwrap();
+            assert!(!mic_open.load(Relaxed));
+            let other = scope.spawn(|| control.resume());
+            control.resume().unwrap();
+            other.join().unwrap().unwrap();
+            assert!(mic_open.load(Relaxed));
+            control.pause().unwrap();
+            stop.store(true, Relaxed);
+            daemon.join().unwrap().unwrap();
+        });
+        assert_eq!(attempts, 3);
+        assert!(control.resume().is_err());
+        let states: Vec<_> = messages
+            .try_iter()
+            .filter(|s| s.starts_with("state="))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                "state=Starting",
+                "state=Running",
+                "state=Paused",
+                "state=Starting",
+                "state=Paused",
+                "state=Starting",
+                "state=Running",
+                "state=Paused",
+                "state=Stopping",
+                "state=Stopped"
+            ]
+        );
+    }
+
+    #[test]
+    fn pause_clears_full_inbox_and_suppresses_late_inference_after_resume() {
+        let (control, requests) = runtime::controls();
+        let stop = AtomicBool::new(false);
+        let (entered, running) = channel();
+        let (release, wait) = channel();
+        let (log, messages) = channel();
+        let mut output = Vec::new();
+        let worker = Worker::spawn_with_progress(
+            Capacity {
+                requests: 1,
+                results: 1,
+            },
+            move |p| {
+                Ok(move |s: &Segment| {
+                    let id = s.onset().samples[0];
+                    entered.send(id).unwrap();
+                    if id == 1 {
+                        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                        assert!(p.interrupt.load(SeqCst));
+                    } else {
+                        assert_eq!(id, 3);
+                        assert!(!p.interrupt.load(SeqCst));
+                    }
+                    Ok(transcript(s))
+                })
+            },
+        )
+        .unwrap();
+        thread::scope(|scope| {
+            let daemon = scope.spawn(|| {
+                let mut first = true;
+                let running = running;
+                runtime::run(
+                    Mode::Daemon,
+                    &stop,
+                    stats(),
+                    || Ok(worker),
+                    |live, lifecycle| {
+                        lifecycle.daemon_sessions(live, requests, |live, lifecycle| {
+                            lifecycle.ready();
+                            if first {
+                                first = false;
+                                live.submit(done(1))?;
+                                assert_eq!(
+                                    running.recv_timeout(Duration::from_secs(5)).unwrap(),
+                                    1
+                                );
+                                live.submit(done(2))?;
+                                until_pause(live, lifecycle)
+                            } else {
+                                // The old inference is still blocked and the queue has one slot.
+                                live.submit(done(3))?;
+                                release.send(()).unwrap();
+                                assert_eq!(
+                                    running.recv_timeout(Duration::from_secs(5)).unwrap(),
+                                    3
+                                );
+                                Ok(())
+                            }
+                        })
+                    },
+                    &mut output,
+                    |line| log.send(line.to_owned()).unwrap(),
+                )
+            });
+            control.pause().unwrap();
+            control.resume().unwrap();
+            daemon.join().unwrap().unwrap();
+        });
+        assert!(output.is_empty());
+        let log = messages.try_iter().collect::<Vec<_>>().join("\n");
+        assert!(!log.contains("id=1 inference"), "{log}");
+        assert!(log.contains("id=3 inference="), "{log}");
+        assert!(log.contains("discarded=2"), "{log}");
+    }
+
+    #[test]
+    fn failed_microphone_stop_never_acknowledges_paused() {
+        let (control, requests) = runtime::controls();
+        let stop = AtomicBool::new(false);
+        let (log, messages) = channel();
+        thread::scope(|scope| {
+            let daemon = scope.spawn(|| {
+                runtime::run(
+                    Mode::Daemon,
+                    &stop,
+                    stats(),
+                    backend,
+                    |live, lifecycle| {
+                        lifecycle.daemon_sessions(live, requests, |live, lifecycle| {
+                            lifecycle.ready();
+                            until_pause(live, lifecycle)?;
+                            Err("cannot stop pipeline".into())
+                        })
+                    },
+                    io::sink(),
+                    |line| log.send(line.to_owned()).unwrap(),
+                )
+            });
+            assert!(
+                control
+                    .pause()
+                    .unwrap_err()
+                    .contains("cannot stop pipeline")
+            );
+            assert_eq!(daemon.join().unwrap().unwrap_err(), "cannot stop pipeline");
+        });
+        assert!(!messages.try_iter().any(|line| line == "state=Paused"));
+    }
+}

@@ -8,8 +8,11 @@ use std::{
     path::PathBuf,
     sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        Arc, Mutex, Weak,
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Relaxed, SeqCst},
+        },
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -69,7 +72,11 @@ struct Queued {
 #[derive(Default)]
 struct Progress {
     cancel: AtomicBool,
-    started: AtomicU64,
+    interrupt: AtomicBool,
+    discard_through: AtomicU64,
+    discarded: AtomicU64,
+    delivering: Mutex<()>,
+    dequeued: AtomicU64,
     completed: AtomicU64,
     empty: AtomicU64,
     failed: AtomicU64,
@@ -81,6 +88,8 @@ struct Progress {
 /// lossless completion. Dropping the handle abandons delivery and joins.
 pub struct Worker {
     requests: Option<SyncSender<Queued>>,
+    incoming: Weak<Mutex<Receiver<Queued>>>,
+    available: Option<SyncSender<()>>,
     capacity: u16,
     used: Cell<bool>,
     progress: Arc<Progress>,
@@ -94,7 +103,9 @@ impl Worker {
     pub fn start(model: PathBuf, config: Config, capacity: Capacity) -> Result<Self, WorkerError> {
         Self::spawn_with_progress(capacity, move |progress| {
             let model = Recognizer::load_with_config(&model, config)?;
-            Ok(move |segment: &Segment| model.segment_with_cancel(segment, Some(&progress.cancel)))
+            Ok(move |segment: &Segment| {
+                model.segment_with_cancel(segment, Some(&progress.interrupt))
+            })
         })
     }
 
@@ -117,6 +128,11 @@ impl Worker {
             return Err(WorkerError::InvalidCapacity);
         }
         let (requests, incoming) = sync_channel::<Queued>(capacity.requests.into());
+        // Never hold the inbox lock while waiting or inferring. Pause can
+        // reclaim queued PCM even when native inference has not returned.
+        let inbox = Arc::new(Mutex::new(incoming));
+        let incoming = Arc::downgrade(&inbox);
+        let (available, notifications) = sync_channel(1);
         let (outgoing, results) = sync_channel(capacity.results.into());
         let progress = Arc::new(Progress::default());
         let state = progress.clone();
@@ -135,16 +151,27 @@ impl Worker {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
+                let work = notifications
+                    .into_iter()
+                    .flat_map(|()| std::iter::from_fn(|| inbox.lock().unwrap().try_recv().ok()));
                 for Queued {
                     request: Request { id, segment },
                     submitted,
-                } in incoming
+                } in work
                 {
-                    if state.cancel.load(Relaxed) {
+                    // Clear only on the worker, before checking the cutoff.
+                    // A concurrent pause either invalidates this ID or sets
+                    // the interrupt for the native call about to start.
+                    state.interrupt.store(false, SeqCst);
+                    if state.cancel.load(SeqCst) {
                         break;
                     }
                     if let Some(start) = submitted {
-                        state.started.fetch_add(1, Relaxed);
+                        state.dequeued.fetch_add(1, Relaxed);
+                        if id <= state.discard_through.load(SeqCst) {
+                            state.discarded.fetch_add(1, Relaxed);
+                            continue;
+                        }
                         let wait = start.elapsed().as_micros() as u64;
                         state.wait_us.fetch_add(wait, Relaxed);
                         state.max_wait_us.fetch_max(wait, Relaxed);
@@ -156,6 +183,10 @@ impl Worker {
                         start_pts: segment.frames()[0].chunk.pts,
                     });
                     drop(segment);
+                    if submitted.is_some() && id <= state.discard_through.load(SeqCst) {
+                        state.discarded.fetch_add(1, Relaxed);
+                        continue;
+                    }
                     if let Ok(transcript) = &result {
                         state.completed.fetch_add(1, Relaxed);
                         // Standalone callers still receive a completion for every
@@ -184,6 +215,8 @@ impl Worker {
         }
         Ok(Self {
             requests: Some(requests),
+            incoming,
+            available: Some(available),
             capacity: capacity.requests,
             used: Cell::new(false),
             progress,
@@ -212,11 +245,15 @@ impl Worker {
             .map_err(|e| match e {
                 TrySendError::Full(q) => TrySendError::Full(q.request),
                 TrySendError::Disconnected(q) => TrySendError::Disconnected(q.request),
-            })
+            })?;
+        // A single notification covers all submissions until the inbox empties.
+        let _ = self.available.as_ref().unwrap().try_send(());
+        Ok(())
     }
 
     fn cancel(&self) {
-        self.progress.cancel.store(true, Relaxed);
+        self.progress.cancel.store(true, SeqCst);
+        self.progress.interrupt.store(true, SeqCst);
         let _ = self.wake.try_send(());
     }
 
@@ -228,6 +265,7 @@ impl Worker {
     /// Stop accepting requests. Queued requests still run in FIFO order.
     pub fn close(&mut self) {
         self.requests.take();
+        self.available.take();
     }
 
     /// Close input, deliver all remaining responses and join. The callback

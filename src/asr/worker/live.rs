@@ -1,10 +1,13 @@
-//! Concurrent delivery for a single capture session.
+//! Ordered delivery across capture sessions on one worker.
 use super::{Progress, Request, Response, Worker};
 use crate::segmentation::CompletedSegment;
 use std::{
     io::Write,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Relaxed, SeqCst},
+        },
         mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
     },
     thread,
@@ -64,7 +67,7 @@ impl Live<'_> {
             segment.speech_frames(),
             segment.is_continuation()
         );
-        let started = self.worker.progress.started.load(Relaxed);
+        let dequeued = self.worker.progress.dequeued.load(Relaxed);
         let status = match self
             .worker
             .submit(Request { id, segment }, Some(Instant::now()))
@@ -73,7 +76,7 @@ impl Live<'_> {
                 self.accepted += 1;
                 self.peak = self
                     .peak
-                    .max((self.accepted - started).min(self.worker.capacity.into()));
+                    .max((self.accepted - dequeued).min(self.worker.capacity.into()));
                 "accepted"
             }
             Err(TrySendError::Full(_)) => {
@@ -91,6 +94,31 @@ impl Live<'_> {
         Ok(())
     }
 
+    /// Live IDs never restart. Invalidate even an in-flight response.
+    pub(crate) fn discard_pending(&mut self) {
+        let p = &self.worker.progress;
+        p.discard_through
+            .store(self.accepted + self.rejected, SeqCst);
+        p.interrupt.store(true, SeqCst);
+        if let Some(inbox) = self.worker.incoming.upgrade() {
+            let removed = inbox.lock().unwrap().try_iter().count() as u64;
+            p.dequeued.fetch_add(removed, Relaxed);
+            p.discarded.fetch_add(removed, Relaxed);
+        }
+    }
+
+    /// Wait for a delivery already past its cutoff check only after capture
+    /// has stopped. A blocked diagnostic must not hold the microphone open.
+    pub(crate) fn finish_pause(&self) -> Result<(), String> {
+        let _delivery = self
+            .worker
+            .progress
+            .delivering
+            .lock()
+            .map_err(|_| "ASR consumer failed")?;
+        self.check()
+    }
+
     /// Stop submission once capture has flushed. Repeated calls are harmless.
     pub fn close(&mut self) {
         self.worker.close();
@@ -101,6 +129,7 @@ impl Live<'_> {
 struct Delivery {
     output_failed: AtomicBool,
     written: AtomicU64,
+    suppressed: AtomicU64,
     reported_errors: AtomicU64,
 }
 
@@ -185,14 +214,17 @@ impl Worker {
             let completed = p.completed.load(Relaxed);
             let failed = p.failed.load(Relaxed);
             let empty = p.empty.load(Relaxed);
-            let started = p.started.load(Relaxed);
+            let dequeued = p.dequeued.load(Relaxed);
+            let discarded = p.discarded.load(Relaxed);
+            let suppressed = delivery.suppressed.load(Relaxed);
             let fatal = if failed_worker {
-                started - completed - failed
+                dequeued - discarded - completed - failed
             } else {
                 0
             };
-            let cancelled = accepted - completed - failed - fatal;
+            let cancelled = accepted - discarded - completed - failed - fatal;
             let undelivered = completed + failed
+                - suppressed
                 - empty
                 - delivery.written.load(Relaxed)
                 - delivery.reported_errors.load(Relaxed);
@@ -209,7 +241,7 @@ impl Worker {
             }
             if drain.stats {
                 diagnostic(&format!(
-                    "ASR submitted={accepted} completed={completed} rejected={rejected} failed={} cancelled={cancelled} undelivered={undelivered} queue_high_watermark={peak} queue_wait_us={} queue_wait_max_us={} empty={empty}",
+                    "ASR submitted={accepted} completed={completed} rejected={rejected} failed={} cancelled={cancelled} undelivered={undelivered} queue_high_watermark={peak} queue_wait_us={} queue_wait_max_us={} empty={empty} discarded={discarded} suppressed={suppressed}",
                     failed + fatal,
                     p.wait_us.load(Relaxed),
                     p.max_wait_us.load(Relaxed)
@@ -237,6 +269,11 @@ fn consume(
         let _ = wake.try_send(());
         if progress.cancel.load(Relaxed) {
             break;
+        }
+        let _delivery = progress.delivering.lock().unwrap();
+        if id <= progress.discard_through.load(SeqCst) {
+            delivery.suppressed.fetch_add(1, Relaxed);
+            continue;
         }
         match result {
             Ok(t) => {
@@ -278,4 +315,47 @@ fn consume(
         }
     }
     output_error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asr::worker::RequestError;
+
+    #[test]
+    fn queued_errors_from_previous_sessions_never_reach_diagnostics() {
+        let state = Progress::default();
+        let delivery = Delivery::default();
+        let (results, rx) = sync_channel(3);
+        let (wake, _rx) = sync_channel(1);
+        for id in 1..=3 {
+            results
+                .send(Response {
+                    id,
+                    result: Err(RequestError {
+                        message: format!("error {id}"),
+                        start: Duration::ZERO,
+                        end: Duration::ZERO,
+                        start_pts: None,
+                    }),
+                })
+                .unwrap();
+        }
+        drop(results);
+        state.discard_through.store(2, SeqCst);
+        let messages = std::cell::RefCell::new(Vec::new());
+        let error = consume(
+            rx,
+            std::io::sink(),
+            &|line| messages.borrow_mut().push(line.to_owned()),
+            &delivery,
+            &state,
+            &wake,
+        );
+        assert!(error.is_none());
+        let messages = messages.into_inner();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].ends_with("error 3"));
+        assert_eq!(delivery.suppressed.load(Relaxed), 2);
+    }
 }

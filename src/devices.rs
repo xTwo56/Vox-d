@@ -40,12 +40,18 @@ pub fn continuous(
         },
         |live, lifecycle| {
             writeln!(io::stderr(), "ASR ready").map_err(|e| e.to_string())?;
-            execute(
-                Audio::Capture(source, processing),
-                &stop,
-                &|| {},
-                Some((live, lifecycle)),
-            )
+            let audio = Audio::Capture(source, processing);
+            let capture = |live: &mut Live<'_>, lifecycle: &mut Lifecycle<'_>| {
+                execute(&audio, &stop, &|| {}, Some((live, lifecycle)))
+            };
+            match mode {
+                Mode::Listen => capture(live, lifecycle),
+                Mode::Daemon => {
+                    // Retain the sender here until a control service owns it.
+                    let (_control, requests) = runtime::controls();
+                    lifecycle.daemon_sessions(live, requests, capture)
+                }
+            }
         },
         io::stdout(),
         |message| {
@@ -83,7 +89,7 @@ pub fn run(audio: Audio, watchdog: Watchdog) -> Result<(), String> {
         }
     });
     execute(
-        audio,
+        &audio,
         &stop,
         &|| {
             let _ = heartbeat.try_send(());
@@ -93,7 +99,7 @@ pub fn run(audio: Audio, watchdog: Watchdog) -> Result<(), String> {
 }
 
 fn execute(
-    audio: Audio,
+    audio: &Audio,
     stop: &AtomicBool,
     heartbeat: &dyn Fn(),
     live: Option<(&mut Live<'_>, &mut Lifecycle<'_>)>,
@@ -314,7 +320,7 @@ fn capture(
     devices: &gst::Bus,
     id: &str,
     heartbeat: &dyn Fn(),
-    processing: Processing,
+    processing: &Processing,
     mut session: Session<'_, '_, '_>,
 ) -> Result<(), String> {
     heartbeat();
@@ -334,6 +340,7 @@ fn capture(
     let mut report = start;
     let mut shutdown = None;
     let mut last_pts = None;
+    let mut pausing = false;
     let result = (|| -> Result<CaptureEnd, String> {
         if session.stop_requested() {
             return Ok(CaptureEnd::Shutdown);
@@ -346,6 +353,13 @@ fn capture(
             if shutdown.is_none() && session.stop_requested() {
                 shutdown = Some(Instant::now());
                 stream.finish()?;
+            }
+            if shutdown.is_none()
+                && let Some((live, lifecycle)) = &mut session.live
+                && lifecycle.pause_requested(live)
+            {
+                pausing = true;
+                return Ok(CaptureEnd::Shutdown);
             }
             if shutdown.is_some_and(|t| t.elapsed() > processing.eos_timeout) {
                 return Err("EOS drain timed out".into());
@@ -428,8 +442,10 @@ fn capture(
             }
         }
     })();
-    if let Some((_, lifecycle)) = &mut session.live {
-        lifecycle.stopping();
+    if pausing {
+        // Drop the segmenter, detector and pipeline with all buffered audio.
+        // The runtime acknowledges only after execute also drops the provider.
+        return stream.stop();
     }
     let reason = result.as_ref().copied().unwrap_or(CaptureEnd::Failure);
     let flushed = segmenter
