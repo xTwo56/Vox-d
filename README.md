@@ -1,201 +1,156 @@
-# Vox-d
+<h1 align="center">Vox-d</h1>
+<p align="center">Local voice input and transcription for the Linux desktop</p>
 
-Vox-d is a local-first voice processing project. The `experiment/gstreamer`
-branch evaluates a complete microphone-to-PCM pipeline on Fedora Linux with
-PipeWire. The CLI validates and counts chunks, then releases them. It does
-not record audio or run speech recognition. The CPAL and Rubato baseline is
-on `main` at `bb620b2`.
+## Contents
 
-## Fedora prerequisites
+- [Overview](#overview)
+- [Features](#features)
+- [Architecture](#architecture)
+- [Technology Stack](#technology-stack)
+- [Prerequisites](#prerequisites)
+- [Installation](#installation)
+- [Configuration](#configuration)
+- [Usage](#usage)
+- [Roadmap](#roadmap)
 
-Use Rust 1.85 or newer and GStreamer **1.28 or newer** throughout. The official
-Rust bindings use their 0.24 line with the `v1_28` feature for native appsink
-leak policy, counters and occupancy. The lockfile selects 0.24.5. The 0.25
-line requires Rust 1.92. The following commands target Fedora 44.
+## Overview
 
-Build tools and native development files
+Vox-d is a local-first, voice-driven desktop assistant project inspired by
+Skydive. Vox-d currently provides the voice input and transcription
+layer. Audio capture, speech detection and recognition run on the local CPU.
+Desktop actions are planned.
+
+## Features
+
+- List and select microphones through the PulseAudio interface.
+- Capture and validate microphone audio, with optional level, speech and
+  segmentation diagnostics.
+- Transcribe microphone speech continuously or transcribe a local WAV file
+  using a multilingual Whisper Tiny or Base model. English translation is optional.
+- Run continuous recognition as a single-instance foreground daemon. Daemon
+  mode reports lifecycle and capture diagnostics on stderr and discards transcript text.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    mic["Microphone via PipeWire Pulse"] --> gst["GStreamer: convert, resample, split"]
+    gst --> sink["Appsink: 16 kHz mono S16LE, 20 ms chunks"]
+    sink --> vad["WebRTC VAD"]
+    vad --> segment["Speech segmentation"]
+    segment --> queue["Bounded ASR request queue"]
+    queue --> whisper["Whisper CPU worker"]
+    whisper --> results["Bounded result queue"]
+    results --> delivery["listen: stdout · daemon: discard"]
+```
+
+Capture stays responsive by dropping the oldest audio buffer when appsink
+fills and rejecting new segments when the ASR request queue fills. Accepted
+transcripts are delivered in order. On SIGINT or SIGTERM, continuous modes
+finish capture, submit eligible speech and drain accepted work. Native calls
+and blocked output can delay shutdown.
+
+## Technology Stack
+
+| Component | Technology |
+| --- | --- |
+| CLI and runtime | Rust, `ctrlc` for signals, `nix` for daemon locking |
+| Audio | GStreamer and PipeWire's PulseAudio compatibility service |
+| Speech detection | WebRTC VAD via `webrtc-vad` |
+| Recognition | `whisper-rs` and bundled whisper.cpp |
+| Configuration | Serde, TOML and XDG directories |
+
+## Prerequisites
+
+The commands below target Fedora Workstation 44 and require Rust 1.88 or newer
+and GStreamer 1.28 or newer. Live capture needs a user audio session with
+PipeWire Pulse running.
 
 ```sh
-sudo dnf install rust cargo gcc pkgconf-pkg-config glib2-devel gstreamer1-devel gstreamer1-plugins-base-devel
+sudo dnf install git rust cargo gcc gcc-c++ cmake clang clang-devel \
+  pkgconf-pkg-config glib2-devel gstreamer1-devel gstreamer1-plugins-base-devel \
+  gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free \
+  pipewire pipewire-pulseaudio wireplumber
+pkg-config --modversion gstreamer-1.0 gstreamer-app-1.0
 ```
 
-Runtime, plugins and desktop sound server
+## Installation
 
 ```sh
-sudo dnf install gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free pipewire pipewire-pulseaudio wireplumber
+git clone https://github.com/xTwo56/Vox-d.git
+cd Vox-d
+cargo install --locked --path .
+export PATH="$HOME/.cargo/bin:$PATH"
+voxd --version
 ```
 
-Run in a user session with the PulseAudio compatibility service active.
-Check each factory individually. The splitter comes from bad-free, Pulse
-from good, and the app, converter, resampler and test source from base.
+For transcription, download the official multilingual Base model with
+`curl`. Vox-d checks model checksums at load time. Microphone diagnostics
+work without a model.
 
 ```sh
-pkg-config --modversion gstreamer-1.0 gstreamer-base-1.0 gstreamer-app-1.0
-for element in pulsesrc audioconvert audioresample capsfilter audiobuffersplit appsink appsrc audiotestsrc; do
-    gst-inspect-1.0 "$element" >/dev/null || break
-done
-gst-inspect-1.0 pulseaudio
-cargo build --locked
-cargo test --locked
+mkdir -p "$HOME/.local/share/voxd"
+export VOXD_ASR_MODEL="$HOME/.local/share/voxd/ggml-base.bin"
+curl --fail --location --output "$VOXD_ASR_MODEL" \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
 ```
 
-The bindings are MIT OR Apache-2.0. Account separately for LGPL GStreamer
-libraries and plugins, their notices, and redistribution of any bundled
-third-party libraries. Prefer distribution packages and check the deployed
-plugin set against [GStreamer licensing guidance](https://gstreamer.freedesktop.org/documentation/frequently-asked-questions/licensing.html).
-There is no requirement for a codec pack or the full collection of plugins.
+## Configuration
 
-## CLI and device model
+Vox-d reads `$XDG_CONFIG_HOME/voxd/config.toml` and uses
+`~/.config/voxd/config.toml` when `XDG_CONFIG_HOME` is unset, empty or relative.
+The default file is optional. Use `--config <path>` to select a different file.
+Precedence runs from CLI flags through environment variables and TOML to
+built-in defaults, field by field.
 
 ```sh
-cargo run --locked -- devices
-cargo run --locked -- config
-cargo run --locked -- config --device 'pulse:<name from devices>'
-cargo run --locked -- capture --device 'pulse:<name from devices>' --sample-rate 48000 --channels 2 --sample-format f32
+voxd config --print-default
+voxd config --init
+voxd config --resolved
 ```
 
-The [Pulse provider](https://gstreamer.freedesktop.org/documentation/pulseaudio/index.html)
-supplies source names, descriptions, default status, advertised caps and
-removal messages. A single provider avoids duplicate entries from a
-multi-provider DeviceMonitor. The exact Pulse source name is prefixed with
-`pulse:`. ALSA IDs from the baseline are incompatible. Names may change
-when profiles change. Selection requires a unique eligible default or an
-exact explicit ID. No arbitrary fallback is used. The same filter excludes
-monitor and loopback labels in IDs, descriptions, node names and device
-classes for both selection modes. Metadata cannot reveal all custom virtual
-routes. Check the session graph when source provenance matters.
+`--init` creates a file and preserves any existing destination.
+`--resolved` displays effective settings without opening a microphone or
+loading a model. Set `model` under `[asr]`, export `VOXD_ASR_MODEL` as shown
+above, or pass `--model` for recognition. Relative model paths resolve from
+the working directory. The generated file covers VAD, segmentation, ASR,
+draining and diagnostics, with capture constraints left unset.
 
-[pulsesrc](https://gstreamer.freedesktop.org/documentation/pulseaudio/pulsesrc.html)
-works with the existing PipeWire Pulse service and provides an explicit
-device property, reported source buffer times and a current-device check.
-Direct pipewiresrc (optional Fedora `pipewire-gstreamer`) uses target-object
-and requires a separate policy for default nodes, identifiers and routing.
-autoaudiosrc can choose another backend. alsasrc can address hardware
-outside desktop policy. Neither is an automatic fallback in this experiment.
+## Usage
 
-Options constrain the **source pad**. Supported spellings are `i16`, `i24`
-(packed), `i32`, `u8` and `f32`, using little endian for multibyte formats.
-The parser rejects incompatible formats. Omitted fields remain negotiable.
-The server may itself convert hardware audio. The CLI cannot infer the
-physical microphone format from the source pad.
+List microphones, check the default device and start live transcription.
+Stop with Ctrl+C. Select a specific input by appending `--device` and a
+full `pulse:` ID from `voxd devices`.
 
-`config` checks advertised caps and constructs and links the pipeline
-without starting recording. Only `capture` can confirm negotiation. It
-reports the requested source, actual negotiated source and verified
-canonical output. Negotiation can still fail on startup.
-
-## Streaming contract
-
-```text
-pulsesrc → requested capsfilter → audioconvert → audioresample
-         → S16LE / 16000 Hz / mono / interleaved capsfilter
-         → audiobuffersplit → bounded appsink → Rust consumer
+```sh
+voxd devices
+voxd config
+voxd listen
 ```
 
-- [audioconvert](https://gstreamer.freedesktop.org/documentation/audioconvert/index.html)
-  uses native channel-position mixing. Ordinary stereo is averaged. Other
-  layouts can have different weights. Dithering is disabled to preserve
-  exact digital silence. Conversion to mono S16 can precede resampling.
-- [audioresample](https://gstreamer.freedesktop.org/documentation/audioresample/index.html)
-  uses the Kaiser default at quality 6 of 10. This trades filter cost and
-  delay for stopband rejection. No second application resampler runs.
-- [audiobuffersplit](https://gstreamer.freedesktop.org/documentation/audiobuffersplit/index.html)
-  uses 1/50 second, strict buffer size, gapless disabled, a one-sample
-  timestamp alignment threshold and zero discontinuity wait. Short tails at
-  EOS and discontinuities are discarded. The splitter does not report their
-  exact count. No application padding is added.
-- [appsink](https://gstreamer.freedesktop.org/documentation/app/appsink.html)
-  has eight slots, downstream leaking, no clock wait, no retained last sample
-  and no EOS wait for a stalled consumer. It drops the oldest queued audio
-  when full, keeping recent speech at the cost of lost words. There is no
-  additional [queue](https://gstreamer.freedesktop.org/documentation/coreelements/queue.html),
-  which would create another streaming thread and buffering boundary.
-- The eight slots hold 160 ms or 5,120 PCM bytes. The Pulse source requests
-  40 ms and a 10 ms period, targeting about 200 ms combined. Actual source
-  settings are printed in microseconds. This budget excludes server and
-  device buffering, resampler history, a partial splitter block, in-flight
-  data, allocation overhead and the chunk currently owned by Rust.
-  It is neither a latency measurement nor a hard end-to-end deadline.
+Use `voxd capture` for capture diagnostics. To transcribe an existing WAV
+file, run the following in Bash and enter its path at the prompt.
 
-The CLI thread pulls samples with a 20 ms timeout. Each mapped sample is
-checked for fixed canonical caps, 640 bytes and 20 ms duration. Rust decodes
-the borrowed bytes directly into one owned `AudioChunk` containing 320 i16
-samples. The map is released before delivery. No audio channel, second
-chunk assembler or application DSP worker is needed. Expensive consumer
-work can cause appsink drops. Native conversion itself still has to keep up.
+```bash
+read -r -p 'WAV file path: ' wav_path
+wav_path=$(realpath -e -- "$wav_path") && voxd transcribe "$wav_path"
+```
 
-Sequence and sample position start at zero and count delivered audio only.
-`timestamp()` uses integer sample positions. `pts` preserves optional
-pipeline presentation time, including observable gaps. It is not a hardware
-wall clock. A discontinuity marks a PTS jump, a subsequent DISCONT flag or
-loss before the first pull. The usual first DISCONT establishes the origin.
-The aggregate drop count remains useful when PTS is missing. Missing timing
-and upstream loss can prevent exact gap localisation. Start a new recognition
-segment at a discontinuity.
+Run recognition in the foreground with transcript text discarded.
 
-### GAP buffers and continuity
+```sh
+voxd daemon
+```
 
-GStreamer 1.28.9's [audioresample GAP path](https://github.com/GStreamer/gstreamer/blob/1.28.9/subprojects/gst-plugins-base/gst/audioresample/gstaudioresample.c#L761-L867)
-can produce a duration shorter than the PCM payload. At 48 kHz the first
-20 ms GAP input produced 272 samples (17 ms) labelled 11 ms. The next PTS
-triggered the strict splitter to discard those 272 samples. EOS left 48
-more. Repeated transitions also affected the following tones.
+Daemon mode requires an existing, user-owned `XDG_RUNTIME_DIR` with mode
+`0700`. It holds an exclusive lock at `$XDG_RUNTIME_DIR/voxd/daemon.lock`
+through shutdown. A second daemon using the same directory exits immediately
+with a contention diagnostic. Leave the lock file in place. The OS releases
+the lock when the process exits.
 
-Vox-d checks timed GAP buffers after conversion to mono S16LE. For a
-readable, nonempty, all-zero payload without a corruption flag, it saves the
-interval and temporarily clears GAP so the native resampler processes the
-actual PCM and filter history. The splitter output probe marks complete,
-entirely silent chunks inside that interval as GAP. Filter tails and mixed
-chunks keep their audio. Only the latest contiguous interval is retained,
-so closely spaced intervals shorter than the processing delay may lose
-metadata. DISCONT resets the interval. Untimed buffers follow native handling.
-Ordinary zeros do not establish a GAP interval. A GAP event has no PCM
-payload and passes through untouched. Missing audio and queue drops still
-use the discontinuity and loss policy above.
+## Roadmap
 
-The unpaced continuity tests use bounded backpressure to exclude test
-consumer starvation. They compare marked and unmarked PCM sample for
-sample across 1, 10 and 60 seconds. The separate paced overload test uses
-the production drop policy.
-
-## Control, metrics and failure policy
-
-The CLI checks the pipeline bus and provider bus between pulls, recalculates
-latency when requested and fails on a pipeline error, clock loss, microphone
-removal, observed reroute, unexpected EOS or five seconds without complete
-audio. Route checks run at the first chunk and approximately once per second
-when the backend reports a current device. No automatic restart is attempted.
-
-Ctrl+C requests EOS. The consumer drains remaining complete samples until
-the bus reports EOS and appsink is empty. The CLI allows one second to
-drain and requests NULL on exit, including ordinary errors. An independent
-watchdog uses a single-slot progress signal without audio. If a blocked
-native call, consumer or output pipe prevents progress for eight seconds,
-or shutdown stalls for three seconds after interruption, the process exits
-with status 124. The watchdog checks at 100 ms intervals. This last resort
-can lose pending output and bypass Rust destructors. It is specific to the
-CLI. Users of the library own their own deadlines.
-
-Periodic and final counters are sink arrivals, pulled buffers, delivered
-frames and chunks, processed milliseconds, current queue occupancy, drops,
-GAP buffers, discontinuities and last PTS. They are sampled separately.
-Upstream loss is unknown. Runtime errors terminate the session and are
-reported on stderr. Startup measures PLAYING request to first validated
-chunk and route check. Shutdown measures EOS request through NULL. Neither
-includes device discovery or an external recognizer.
-
-## Verification
-
-`tests/pipeline.rs` uses finite appsrc fixtures and paced audiotestsrc streams
-without a microphone. It covers PCM ordering, sizes, timestamps, loss,
-signal fidelity, negotiation failure, EOS and teardown. The phase test
-allows less than 0.1 output sample of fixed offset at 1 kHz and requires
-RMS residual and 11 kHz alias below 0.001 full scale away from signal edges.
-The overload test stalls consumption while 24 paced buffers arrive and
-checks exactly which eight remain after the first pull.
-
-For a separate physical smoke check, confirm the intended microphone in
-`voxd devices`, run capture with and without overrides, check the verified
-caps and counters, then press Ctrl+C. Repeat with a removable microphone
-and unplug it. Check that capture exits with an error instead of silently
-changing devices. A virtual fixture cannot establish these hardware results.
+- **Implemented** — local audio capture, speech detection and transcription.
+- **Implemented** — typed configuration, foreground daemon lifecycle and instance locking.
+- **Planned** — local IPC and service integration.
+- **Planned** — voice-driven desktop actions.

@@ -678,4 +678,166 @@ mod lifecycle {
             ["state=Starting", "state=Stopping", "state=Stopped"]
         );
     }
+
+    #[test]
+    fn cancellation_before_readiness_with_zero_drain_is_clean() {
+        let stop = AtomicBool::new(false);
+        let (log, messages) = channel();
+        runtime::run(
+            Mode::Daemon,
+            &stop,
+            Drain {
+                timeout: Duration::ZERO,
+                stats: true,
+            },
+            backend,
+            |_, lifecycle| {
+                stop.store(true, Relaxed);
+                lifecycle.ready();
+                assert!(lifecycle.stop_requested());
+                lifecycle.stopping();
+                Ok(())
+            },
+            io::sink(),
+            |msg| log.send(msg.to_owned()).unwrap(),
+        )
+        .unwrap();
+        let messages: Vec<_> = messages.try_iter().collect();
+        assert_eq!(
+            messages
+                .iter()
+                .filter_map(|m| m.strip_prefix("state="))
+                .collect::<Vec<_>>(),
+            ["Starting", "Stopping", "Stopped"]
+        );
+        assert!(messages.iter().any(|m| m.contains("submitted=0")));
+    }
+
+    #[test]
+    fn startup_error_survives_simultaneous_stop() {
+        let stop = AtomicBool::new(false);
+        let (log, messages) = channel();
+        let result = runtime::run(
+            Mode::Daemon,
+            &stop,
+            Drain::default(),
+            || {
+                stop.store(true, Relaxed);
+                Err("model startup failed".into())
+            },
+            |_, _| panic!("capture must not start"),
+            io::sink(),
+            |msg| log.send(msg.to_owned()).unwrap(),
+        );
+        assert_eq!(result.unwrap_err(), "model startup failed");
+        assert_eq!(
+            messages.try_iter().collect::<Vec<_>>(),
+            ["state=Starting", "state=Stopping", "state=Failed"]
+        );
+    }
+
+    #[test]
+    fn signals_drain_saturated_session_once() {
+        use std::process::Command;
+        const CHILD: &str = "VOXD_TEST_SIGNAL_CHILD";
+        let Ok(signal) = std::env::var(CHILD) else {
+            // A process-wide handler belongs exclusively to this child test.
+            for signal in ["INT", "TERM"] {
+                let child = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env(CHILD, signal)
+                    .output()
+                    .unwrap();
+                assert!(child.status.success(), "{child:?}");
+                assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+            }
+            return;
+        };
+        let stop = runtime::install_stop_handler().unwrap();
+        let (entered, running) = sync_channel(1);
+        let (release, wait) = sync_channel(1);
+        let (log, messages) = channel();
+        let mut output = Vec::new();
+        let mode = if signal == "INT" {
+            Mode::Daemon
+        } else {
+            Mode::Listen
+        };
+        let timeout = Duration::from_secs(5);
+        runtime::run(
+            mode,
+            &stop,
+            stats(),
+            || {
+                Worker::spawn(
+                    Capacity {
+                        requests: 1,
+                        results: 1,
+                    },
+                    move || {
+                        Ok(move |segment: &Segment| {
+                            if segment.start().is_zero() {
+                                entered.send(()).unwrap();
+                                wait.recv_timeout(timeout).unwrap();
+                            }
+                            Ok(transcript(segment))
+                        })
+                    },
+                )
+                .map_err(|e| format!("{e:?}"))
+            },
+            |live, lifecycle| {
+                lifecycle.ready();
+                live.submit(done(0))?;
+                running.recv_timeout(timeout).unwrap();
+                live.submit(done(1))?;
+                let send = |name: &str| {
+                    let status = Command::new("kill")
+                        .args(["-s", name, &std::process::id().to_string()])
+                        .status()
+                        .unwrap();
+                    assert!(status.success());
+                };
+                send(if signal == "INT" { "INT" } else { "TERM" });
+                let deadline = Instant::now() + timeout;
+                while !lifecycle.stop_requested() {
+                    assert!(Instant::now() < deadline, "signal was not handled");
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+                send("TERM");
+                send("INT");
+                assert!(lifecycle.stop_requested());
+                // Final eligible speech still follows the bounded admission policy.
+                live.submit(done(2))?;
+                release.send(()).unwrap();
+                Ok(())
+            },
+            &mut output,
+            |msg| log.send(msg.to_owned()).unwrap(),
+        )
+        .unwrap();
+        let messages: Vec<_> = messages.try_iter().collect();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.contains("submitted=2 completed=2 rejected=1"))
+                .count(),
+            1
+        );
+        if mode == Mode::Daemon {
+            assert!(output.is_empty());
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter_map(|m| m.strip_prefix("state="))
+                    .collect::<Vec<_>>(),
+                ["Starting", "Running", "Stopping", "Stopped"]
+            );
+        } else {
+            assert_eq!(
+                String::from_utf8(output).unwrap(),
+                "[id=1 start_ms=0 end_ms=200] 0\n[id=2 start_ms=200 end_ms=400] 1\n"
+            );
+        }
+    }
 }

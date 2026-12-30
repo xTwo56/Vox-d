@@ -161,7 +161,11 @@ impl Worker {
             if let Err(e) = captured {
                 errors.push(e);
             }
-            if let Err(reason) = done.recv_timeout(drain.timeout) {
+            // With no accepted work, closing input is enough to release both
+            // threads. A zero inference budget must not fail idle startup.
+            if accepted != 0
+                && let Err(reason) = done.recv_timeout(drain.timeout)
+            {
                 worker.cancel();
                 if reason == RecvTimeoutError::Timeout {
                     let message = format!("ASR drain deadline expired after {:?}", drain.timeout);

@@ -18,11 +18,6 @@ use voxd::{
     vad::Detector,
 };
 
-fn handle_interrupt(stop: &Arc<AtomicBool>) -> Result<(), String> {
-    let stop = Arc::clone(stop);
-    ctrlc::set_handler(move || stop.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())
-}
-
 pub fn continuous(
     mode: Mode,
     source: Source,
@@ -30,21 +25,11 @@ pub fn continuous(
     settings: InferenceWorker,
     processing: Processing,
 ) -> Result<(), String> {
-    let stop = Arc::new(AtomicBool::new(false));
-    // Install shutdown handlers before publishing Starting. Only daemon
-    // sessions opt into SIGTERM, leaving the existing CLI signal policy intact.
-    if mode == Mode::Daemon {
-        use signal_hook::{
-            consts::{SIGINT, SIGTERM},
-            flag,
-        };
-        for signal in [SIGINT, SIGTERM] {
-            flag::register(signal, Arc::clone(&stop))
-                .map_err(|err| format!("install signal handler: {err}"))?;
-        }
-    } else {
-        handle_interrupt(&stop)?;
-    }
+    let stop = runtime::install_stop_handler()?;
+    // The guard outlives the capture session and both ASR thread joins.
+    let _daemon_lock = (mode == Mode::Daemon)
+        .then(crate::daemon_lock::acquire)
+        .transpose()?;
     runtime::run(
         mode,
         &stop,
@@ -71,7 +56,11 @@ pub fn continuous(
 
 // Scope the watchdog to standalone audio I/O.
 pub fn run(audio: Audio, watchdog: Watchdog) -> Result<(), String> {
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = if matches!(audio, Audio::Capture(..)) {
+        runtime::install_stop_handler()?
+    } else {
+        Arc::new(AtomicBool::new(false))
+    };
     let watchdog_stop = Arc::clone(&stop);
     let (heartbeat, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -93,9 +82,6 @@ pub fn run(audio: Audio, watchdog: Watchdog) -> Result<(), String> {
             }
         }
     });
-    if matches!(audio, Audio::Capture(..)) {
-        handle_interrupt(&stop)?;
-    }
     execute(
         audio,
         &stop,
@@ -112,12 +98,26 @@ fn execute(
     heartbeat: &dyn Fn(),
     live: Option<(&mut Live<'_>, &mut Lifecycle<'_>)>,
 ) -> Result<(), String> {
+    // Native calls can block. Check for cancellation between startup phases.
+    let cancelled = || stop.load(Ordering::Relaxed);
+    if cancelled() {
+        return Ok(());
+    }
     gst::init().map_err(|e| format!("GStreamer initialization failed: {e}"))?;
     if gst::version() < (1, 28, 0, 0) {
         return Err("Vox-d requires GStreamer 1.28 or newer".into());
     }
+    if cancelled() {
+        return Ok(());
+    }
     let devices = Inputs::open()?;
+    if cancelled() {
+        return Ok(());
+    }
     let inputs = devices.microphones();
+    if cancelled() {
+        return Ok(());
+    }
     let (options, processing) = match audio {
         Audio::Devices => return list(&inputs).map_err(|e| e.to_string()),
         Audio::Inspect(source) => (source, None),
@@ -136,7 +136,13 @@ fn execute(
     source.set_property("device", &mic.id);
     source.set_property("buffer-time", options.buffer_us);
     source.set_property("latency-time", options.latency_us);
+    if cancelled() {
+        return Ok(());
+    }
     let stream = AudioPipeline::new(source.clone(), &requested)?;
+    if cancelled() {
+        return Ok(());
+    }
     let diagnostics: &mut dyn Write = if live.is_some() {
         &mut io::stderr()
     } else {
@@ -280,6 +286,13 @@ struct Session<'a, 'b, 'c> {
 }
 
 impl Session<'_, '_, '_> {
+    fn stop_requested(&mut self) -> bool {
+        match &mut self.live {
+            Some((_, lifecycle)) => lifecycle.stop_requested(),
+            None => self.stop.load(Ordering::Relaxed),
+        }
+    }
+
     fn complete(
         &mut self,
         completed: CompletedSegment,
@@ -322,15 +335,15 @@ fn capture(
     let mut shutdown = None;
     let mut last_pts = None;
     let result = (|| -> Result<CaptureEnd, String> {
+        if session.stop_requested() {
+            return Ok(CaptureEnd::Shutdown);
+        }
         stream.start()?;
         loop {
             if let Some((live, _)) = &session.live {
                 live.check()?;
             }
-            if session.stop.load(Ordering::Relaxed) && shutdown.is_none() {
-                if let Some((_, lifecycle)) = &mut session.live {
-                    lifecycle.stopping();
-                }
+            if shutdown.is_none() && session.stop_requested() {
                 shutdown = Some(Instant::now());
                 stream.finish()?;
             }
@@ -446,12 +459,29 @@ fn capture(
     } else {
         Ok(())
     };
-    let end = result?;
-    flushed?;
-    if end == CaptureEnd::EndOfStream {
-        return Err("microphone source ended unexpectedly".into());
+    capture_outcome(result, flushed.map(drop), stopped, reported)
+}
+
+fn capture_outcome(
+    result: Result<CaptureEnd, String>,
+    flushed: Result<(), String>,
+    stopped: Result<(), String>,
+    reported: Result<(), String>,
+) -> Result<(), String> {
+    let capture = match result {
+        Ok(CaptureEnd::EndOfStream) => Err("microphone source ended unexpectedly".into()),
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    };
+    let errors: Vec<_> = [capture, flushed, stopped, reported]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join(", "))
     }
-    stopped.and(reported)
 }
 
 fn check_route(source: &gst::Element, id: &str) -> Result<(), String> {
@@ -610,6 +640,41 @@ fn stats(
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn cleanup_errors_follow_the_original_capture_failure() {
+        let error = capture_outcome(
+            Err("lost device".into()),
+            Err("flush failed".into()),
+            Err("stop failed".into()),
+            Err("report failed".into()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "lost device, flush failed, stop failed, report failed"
+        );
+        assert_eq!(
+            capture_outcome(
+                Ok(CaptureEnd::Shutdown),
+                Ok(()),
+                Err("stop failed".into()),
+                Ok(())
+            ),
+            Err("stop failed".into()),
+        );
+        assert_eq!(
+            capture_outcome(
+                Ok(CaptureEnd::EndOfStream),
+                Err("flush failed".into()),
+                Ok(()),
+                Ok(())
+            )
+            .unwrap_err(),
+            "microphone source ended unexpectedly, flush failed"
+        );
+    }
+
     #[test]
     fn levels_aggregate_samples_and_reset_between_reports() {
         let mut levels = AudioLevels::default();

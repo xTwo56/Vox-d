@@ -18,7 +18,8 @@ impl TestDir {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            match fs::create_dir(&path) {
+            use std::os::unix::fs::DirBuilderExt;
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => return Self(path),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => panic!("create test directory: {err}"),
@@ -455,4 +456,173 @@ fn generation_rejects_conflicting_flags_without_writing() {
         &["unexpected argument", "--channels"],
     );
     assert!(!dir.0.join(".config").exists());
+}
+
+fn daemon(dir: &TestDir, model: impl AsRef<Path>) -> Command {
+    let mut cmd = dir.cli();
+    cmd.env("XDG_RUNTIME_DIR", &dir.0)
+        .args(["daemon", "--model"])
+        .arg(model.as_ref());
+    cmd
+}
+
+#[test]
+fn daemon_validates_before_startup_and_reports_model_failure_without_capture() {
+    let dir = TestDir::new();
+    let invalid = dir
+        .cli()
+        .args(["daemon", "--model", "Cargo.toml", "--channels", "0"])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        stderr.contains("invalid channel count") && !stderr.contains("state="),
+        "{stderr}"
+    );
+
+    let failure = daemon(&dir, manifest_path())
+        .args(["--language", "en", "--device", "pulse:absent"])
+        .output()
+        .unwrap();
+    assert!(!failure.status.success());
+    assert!(failure.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&failure.stderr);
+    assert!(stderr.contains("checksum mismatch"), "{stderr}");
+    assert_eq!(
+        stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("state="))
+            .collect::<Vec<_>>(),
+        ["Starting", "Stopping", "Failed"]
+    );
+}
+
+fn manifest_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")
+}
+
+#[test]
+fn daemon_lock_blocks_other_processes_and_recovers_after_sigkill() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::fs::MetadataExt,
+        process::{Child, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+    struct Holder(Child);
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = TestDir::new();
+    let fifo = dir.0.join("startup.fifo");
+    // Stall model open after claiming the lock, without a model or microphone.
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    let mut holder = Holder(daemon(&dir, &fifo).stderr(Stdio::piped()).spawn().unwrap());
+    let stderr = holder.0.stderr.take().unwrap();
+    let (ready, started) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        BufReader::new(stderr).read_line(&mut line).unwrap();
+        let _ = ready.send(line);
+    });
+    assert_eq!(
+        started.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "state=Starting\n"
+    );
+
+    let path = dir.0.join("voxd/daemon.lock");
+    let before = fs::metadata(&path).unwrap();
+    assert_eq!(before.mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
+        0o700
+    );
+    let mut contender = daemon(&dir, manifest_path());
+    let (finished, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = finished.send(contender.output().unwrap());
+    });
+    failure(
+        result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("lock attempt must not wait"),
+        &["already running", "daemon.lock"],
+    );
+
+    // Other commands still run while the daemon owns the lock.
+    failure(
+        dir.cli()
+            .args(["listen", "--model"])
+            .arg(manifest_path())
+            .output()
+            .unwrap(),
+        &["checksum mismatch"],
+    );
+
+    holder.0.kill().unwrap();
+    assert!(!holder.0.wait().unwrap().success());
+    // The first restart fails at model validation and releases normally.
+    for _ in 0..2 {
+        failure(
+            daemon(&dir, manifest_path()).output().unwrap(),
+            &["checksum mismatch"],
+        );
+        assert_eq!(fs::metadata(&path).unwrap().ino(), before.ino());
+    }
+}
+
+#[test]
+fn daemon_rejects_missing_insecure_and_unsafe_runtime_paths() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = TestDir::new();
+    let run = |path: &Path| {
+        daemon(&dir, manifest_path())
+            .env("XDG_RUNTIME_DIR", path)
+            .output()
+            .unwrap()
+    };
+    failure(
+        daemon(&dir, manifest_path())
+            .env_remove("XDG_RUNTIME_DIR")
+            .output()
+            .unwrap(),
+        &["XDG_RUNTIME_DIR must be set"],
+    );
+    failure(run(Path::new("relative")), &["absolute path"]);
+    failure(run(&dir.0.join("missing")), &["open XDG_RUNTIME_DIR"]);
+    let insecure = dir.0.join("insecure");
+    fs::create_dir(&insecure).unwrap();
+    fs::set_permissions(&insecure, fs::Permissions::from_mode(0o755)).unwrap();
+    failure(run(&insecure), &["permissions 0700"]);
+
+    let alias = dir.0.join("alias");
+    symlink(&dir.0, &alias).unwrap();
+    failure(run(&alias), &["open XDG_RUNTIME_DIR"]);
+
+    let app = dir.0.join("voxd");
+    symlink(&dir.0, &app).unwrap();
+    failure(run(&dir.0), &["open daemon directory"]);
+    fs::remove_file(&app).unwrap();
+    fs::create_dir(&app).unwrap();
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+    let lock = app.join("daemon.lock");
+    let target = dir.write("untouched", "keep");
+    symlink(&target, &lock).unwrap();
+    failure(run(&dir.0), &["open daemon lock"]);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    fs::remove_file(&lock).unwrap();
+    fs::hard_link(&target, &lock).unwrap();
+    failure(run(&dir.0), &["invalid file type or link count"]);
+    fs::remove_file(lock).unwrap();
+    let lock = dir.write("voxd/daemon.lock", "");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+    failure(run(&dir.0), &["permissions 0600"]);
 }

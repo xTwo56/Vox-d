@@ -3,6 +3,8 @@ use std::{env, ffi::OsStr, process::ExitCode};
 #[cfg(target_os = "linux")]
 mod config;
 #[cfg(target_os = "linux")]
+mod daemon_lock;
+#[cfg(target_os = "linux")]
 mod devices;
 
 const USAGE: &str =

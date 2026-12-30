@@ -2,8 +2,21 @@
 use crate::asr::worker::{Drain, Live, Worker};
 use std::{
     io::{self, Write},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
+
+/// Install once per CLI process, before starting any components. The handler
+/// only latches the request. Inference cancellation has its own drain deadline.
+pub fn install_stop_handler() -> Result<Arc<AtomicBool>, String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let requested = Arc::clone(&stop);
+    ctrlc::set_handler(move || requested.store(true, Ordering::Relaxed))
+        .map_err(|err| format!("install shutdown handler: {err}"))?;
+    Ok(stop)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -32,10 +45,18 @@ impl Lifecycle<'_> {
         (self.observe)(state);
     }
 
+    /// Observe a latched signal between startup operations or capture polls.
+    pub fn stop_requested(&mut self) -> bool {
+        if self.stop.load(Ordering::Relaxed) {
+            self.stopping();
+        }
+        self.state == State::Stopping
+    }
+
     /// Called after the first verified chunk, while the consumer and worker
     /// are both available. Shutdown during negotiation skips Running.
     pub fn ready(&mut self) {
-        if self.state == State::Starting && !self.stop.load(Ordering::Relaxed) {
+        if !self.stop_requested() && self.state == State::Starting {
             self.transition(State::Running);
         }
     }
@@ -70,17 +91,19 @@ pub fn run(
     };
     observe(State::Starting);
     let result = (|| {
-        if stop.load(Ordering::Relaxed) {
+        if lifecycle.stop_requested() {
             return Ok(());
         }
         let worker = start()?;
-        if stop.load(Ordering::Relaxed) {
-            lifecycle.stopping();
+        if lifecycle.stop_requested() {
             return worker
                 .shutdown(drop)
                 .map_err(|e| format!("ASR shutdown: {e:?}"));
         }
         let session = |live: &mut Live<'_>| {
+            if lifecycle.stop_requested() {
+                return Ok(());
+            }
             let result = capture(live, &mut lifecycle);
             lifecycle.stopping();
             result
