@@ -129,6 +129,18 @@ impl Output {
     }
 
     #[cfg(target_os = "linux")]
+    pub fn error_detail(self, error: &dyn std::error::Error) {
+        self.diagnostic(Level::Verbose, format_args!("Cause: {error}"));
+        if self.enabled(Level::Debug) {
+            let mut source = error.source();
+            while let Some(cause) = source {
+                self.diagnostic(Level::Debug, format_args!("Caused by: {cause}"));
+                source = cause.source();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn report(self, kind: voxd::Diagnostic, message: fmt::Arguments<'_>) {
         self.diagnostic(Self::threshold(kind), message);
     }

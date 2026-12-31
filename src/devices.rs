@@ -167,10 +167,17 @@ fn execute(
         )
     };
     let Some(processing) = processing else {
-        let selected = selected();
-        return output.result(format_args!(
-            "{selected}\nNegotiated source: unavailable until capture starts\nResolved capture configuration: {options}\n"
-        )).map_err(Into::into);
+        output.result(format_args!(
+            "Microphone configuration\n  Input             {}\n  Requested format  {requested}\n",
+            mic.name
+        ))?;
+        if output.enabled(Level::Verbose) {
+            output.result(format_args!(
+                "  Pulse ID          pulse:{}\n  Downstream format {}\n  Buffer / latency  {} / {} µs\n  Negotiated format available after capture starts\n",
+                mic.id, pipeline::canonical(), options.buffer_us, options.latency_us
+            ))?;
+        }
+        return Ok(());
     };
     if !recovering && output.enabled(Level::Verbose) {
         output.try_diagnostic(Level::Verbose, format_args!("{}", selected()))?;
@@ -260,7 +267,7 @@ fn select<'a>(inputs: &'a [Microphone], id: Option<&str>) -> Result<&'a Micropho
     let key = id.unwrap_or("system default");
     let mic = matches.next().ok_or_else(|| {
         CaptureError::Unavailable(format!(
-            "no eligible microphone for {key}. Run `voxd devices` and select --device pulse:<name>"
+            "no eligible microphone for {key}. Run `voxd devices -v` and select --device pulse:<name>"
         ))
     })?;
     if matches.next().is_some() {
@@ -270,26 +277,33 @@ fn select<'a>(inputs: &'a [Microphone], id: Option<&str>) -> Result<&'a Micropho
 }
 
 fn list(inputs: &[Microphone], output: Output) -> io::Result<()> {
-    let mut out = output.stdout().lock();
-    writeln!(
-        out,
-        "Audio backend: GStreamer PulseAudio (PipeWire compatible)"
-    )?;
+    write_devices(inputs, output, &mut output.stdout().lock())
+}
+
+fn write_devices(inputs: &[Microphone], output: Output, out: &mut impl Write) -> io::Result<()> {
     if inputs.is_empty() {
-        writeln!(out, "No eligible microphones found.")?;
+        return writeln!(out, "No eligible microphones found.");
     }
-    for m in inputs {
+    if output.enabled(Level::Debug) {
+        writeln!(out, "Backend  GStreamer PulseAudio (PipeWire compatible)")?;
+    }
+    for mic in inputs {
         writeln!(
             out,
-            "- {} (ID: pulse:{}){} | advertised caps: {}",
-            m.name,
-            m.id,
-            if m.default { " [default]" } else { "" },
-            m.caps
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "unavailable".into())
+            "{}{}",
+            mic.name,
+            if mic.default { " (default)" } else { "" }
         )?;
+        if output.enabled(Level::Verbose) {
+            writeln!(out, "  ID            pulse:{}", mic.id)?;
+        }
+        if output.enabled(Level::Debug) {
+            write!(out, "  Capabilities  ")?;
+            match &mic.caps {
+                Some(caps) => writeln!(out, "{caps}")?,
+                None => writeln!(out, "unavailable")?,
+            }
+        }
     }
     Ok(())
 }
@@ -725,6 +739,32 @@ fn stats(
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn device_list_adds_ids_and_capabilities_at_each_level() {
+        gst::init().unwrap();
+        let mut inputs = [mic("usb", true), mic("laptop", false)];
+        inputs[1].name = "Laptop microphone".into();
+        inputs[0].caps = Some(gst::Caps::new_empty_simple("audio/x-raw"));
+        for (flags, expected) in [
+            (vec![], "USB Mic (default)\nLaptop microphone\n"),
+            (vec!["-q"], "USB Mic (default)\nLaptop microphone\n"),
+            (
+                vec!["-v"],
+                "USB Mic (default)\n  ID            pulse:usb\nLaptop microphone\n  ID            pulse:laptop\n",
+            ),
+            (
+                vec!["-vv"],
+                "Backend  GStreamer PulseAudio (PipeWire compatible)\nUSB Mic (default)\n  ID            pulse:usb\n  Capabilities  audio/x-raw\nLaptop microphone\n  ID            pulse:laptop\n  Capabilities  unavailable\n",
+            ),
+        ] {
+            let (output, parsed) = Output::parse(flags.into_iter().map(OsString::from));
+            assert!(parsed.unwrap().is_empty());
+            let mut written = Vec::new();
+            write_devices(&inputs, output, &mut written).unwrap();
+            assert_eq!(written, expected.as_bytes());
+        }
+    }
 
     #[test]
     fn cleanup_errors_follow_the_original_capture_failure() {

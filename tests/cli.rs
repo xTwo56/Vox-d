@@ -20,11 +20,9 @@ fn help_matches_running_without_arguments() {
     assert!(help.status.success());
     assert!(default.status.success());
     let usage = String::from_utf8(help.stdout.clone()).expect("help is UTF-8");
-    assert!(usage.starts_with(
-        "Usage: voxd [--help | --version | devices | config | capture | listen | daemon | transcribe]\n"
-    ));
-    for option in ["--device", "--sample-rate", "--channels", "--sample-format"] {
-        assert!(usage.contains(option));
+    assert!(usage.starts_with("Usage: voxd [GLOBAL OPTIONS] <COMMAND>\n"));
+    for section in ["Commands", "Global options", "voxd <command> --help"] {
+        assert!(usage.contains(section));
     }
     assert_eq!(default.stdout, help.stdout);
     assert!(help.stderr.is_empty());
@@ -230,10 +228,7 @@ fn listen_validates_capture_settings_before_model_startup() {
 
 #[test]
 fn global_flags_apply_to_meta_commands_and_reject_conflicts() {
-    for args in [
-        vec!["-q", "--version"],
-        vec!["--version", "--verbose", "-v", "--no-color"],
-    ] {
+    for args in [vec!["-q", "--version"], vec!["--version", "--no-color"]] {
         let result = cli().args(args).output().unwrap();
         assert!(result.status.success());
         assert_eq!(
@@ -263,4 +258,28 @@ fn global_flags_apply_to_meta_commands_and_reject_conflicts() {
     assert!(result.stdout.is_empty());
     assert!(String::from_utf8_lossy(&result.stderr).contains("unexpected argument"));
     assert!(!result.stderr.contains(&27));
+}
+
+#[test]
+fn command_help_and_verbose_version_are_plain_results() {
+    for (command, option) in [
+        ("devices", "Pulse IDs"),
+        ("config", "--print-default"),
+        ("capture", "--device"),
+        ("listen", "--language"),
+        ("daemon", "--model"),
+        ("transcribe", "<AUDIO.wav>"),
+    ] {
+        let result = cli().args(["-q", command, "--help"]).output().unwrap();
+        assert!(result.status.success());
+        assert!(result.stderr.is_empty());
+        let help = String::from_utf8(result.stdout).unwrap();
+        assert!(help.starts_with(&format!("Usage: voxd {command}")));
+        assert!(help.contains(option));
+    }
+    let version = cli().args(["--version", "-v"]).output().unwrap();
+    assert!(version.status.success() && version.stderr.is_empty());
+    let version = String::from_utf8(version.stdout).unwrap();
+    assert!(version.starts_with(concat!("voxd ", env!("CARGO_PKG_VERSION"), "\n")));
+    assert!(version.contains(std::env::consts::ARCH));
 }

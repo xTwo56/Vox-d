@@ -107,6 +107,19 @@ impl Config {
 impl std::fmt::Display for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let ms = |frames: usize| frames as u128 * FRAME.as_millis();
+        if f.alternate() {
+            return write!(
+                f,
+                "  Pre-roll          {} ms\n  Onset             {} votes in {} ms\n  Segment limit     {} ms\n  End silence       {} ms\n  Minimum speech    {} ms\n  Trailing padding  {} ms",
+                ms(self.pre_roll),
+                self.required,
+                ms(self.window),
+                ms(self.limit),
+                ms(self.silence),
+                ms(self.minimum),
+                ms(self.padding)
+            );
+        }
         write!(
             f,
             "pre_roll_ms={} onset_window_ms={} onset_votes={} max_ms={} silence_ms={} min_speech_ms={} padding_ms={}",

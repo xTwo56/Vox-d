@@ -463,7 +463,9 @@ fn parse_device_id(value: &str) -> Result<String, String> {
         .strip_prefix("pulse:")
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| format!("invalid Pulse device ID {value:?}. Use an ID from `voxd devices`."))
+        .ok_or_else(|| {
+            format!("invalid Pulse device ID {value:?}. Use an ID from `voxd devices -v`.")
+        })
 }
 
 fn parse_sample_format(value: &str) -> Result<&'static str, String> {
@@ -677,41 +679,119 @@ pub(super) fn inspect_resolved(
     args: impl Iterator<Item = OsString>,
     file: &file::File,
     mut lookup: impl FnMut(&str) -> Option<OsString>,
+    output: crate::output::Output,
 ) -> Result<String, String> {
-    let source = Source::parse(args)?.with_file(&file.capture)?;
+    use crate::output::Level;
+    use std::fmt::Write as _;
+
+    let cli = Source::parse(args)?;
+    let capture_sources = [
+        (
+            "Device",
+            cli.device.is_some(),
+            file.capture.device.is_some(),
+        ),
+        (
+            "Sample rate",
+            cli.overrides.sample_rate.is_some(),
+            file.capture.sample_rate.is_some(),
+        ),
+        (
+            "Channels",
+            cli.overrides.channels.is_some(),
+            file.capture.channels.is_some(),
+        ),
+        (
+            "Sample format",
+            cli.overrides.sample_format.is_some(),
+            file.capture.sample_format.is_some(),
+        ),
+    ];
+    let source = cli.with_file(&file.capture)?;
+    let mut environment = Vec::new();
+    let mut lookup = |key: &str| {
+        let value = lookup(key);
+        if value.is_some() && output.enabled(Level::Debug) {
+            environment.push(key.to_owned());
+        }
+        value
+    };
     let processing = Processing::resolve(file, &mut lookup)?;
     let (model, decoding) = AsrOverrides::default().resolve(&file.asr, &mut lookup)?;
     let worker = worker(&file.worker, lookup)?;
-    let diagnostics = processing.diagnostics;
-    let model = model
-        .map(|path| format!("{path:?}"))
-        .unwrap_or_else(|| "unset".into());
-    let watchdog = Watchdog::default();
-    Ok(format!(
-        "Resolved configuration\n\
-         capture: {source} eos_timeout_ms={} audio_timeout_ms={}\n\
-         vad: mode={:?}\n\
-         segmentation: {}\n\
-         asr: model={model} {decoding}\n\
-         worker: drain_ms={} stats={} request_capacity={} result_capacity={}\n\
-         diagnostics: audio_levels={} vad_stats={} segment_stats={} interval_ms={}\n\
-         watchdog: poll_interval_ms={} stall_timeout_ms={} shutdown_timeout_ms={}",
-        processing.eos_timeout.as_millis(),
-        processing.audio_timeout.as_millis(),
-        processing.sensitivity,
-        processing.segmentation,
-        worker.drain.timeout.as_millis(),
-        worker.drain.stats,
-        worker.capacity.requests,
-        worker.capacity.results,
-        diagnostics.audio_levels,
-        diagnostics.vad_stats,
-        diagnostics.segment_stats,
-        diagnostics.interval.as_millis(),
-        watchdog.poll_interval.as_millis(),
-        watchdog.stall_timeout.as_millis(),
-        watchdog.shutdown_timeout.as_millis(),
-    ))
+    let device = source
+        .device
+        .as_ref()
+        .map_or("system default".into(), |id| format!("pulse:{id}"));
+    let model = model.map_or("unset".into(), |path| format!("{path:?}"));
+    let rate = source
+        .overrides
+        .sample_rate
+        .map_or("auto".into(), |rate| format!("{rate} Hz"));
+    let channels = source
+        .overrides
+        .channels
+        .map_or("auto".into(), |n| n.to_string());
+    let format = source.overrides.sample_format.unwrap_or("auto");
+    let language = decoding.language();
+    let mut report = format!(
+        "Resolved configuration\n  Device           {device}\n  Sample rate      {rate}\n  Channels         {channels}\n  Sample format    {format}\n  ASR model        {model}\n  ASR language     {language}"
+    );
+    if output.enabled(Level::Verbose) {
+        let diagnostics = processing.diagnostics;
+        let watchdog = Watchdog::default();
+        let threads = decoding
+            .thread_count()
+            .map_or("native default".into(), |n| n.to_string());
+        let _ = write!(
+            report,
+            "\n\nCapture\n  Buffer / latency  {} / {} µs\n  EOS timeout       {:?}\n  Audio timeout     {:?}\n\nSpeech\n  VAD mode          {:?}\n{:#}\n\nRecognition\n  Threads           {threads}\n  Translate         {}\n  Drain timeout     {:?}\n  Queue capacities  {} requests / {} results\n\nDiagnostics\n  Audio levels      {}\n  VAD statistics    {}\n  Segment statistics {}\n  ASR statistics    {}\n  Report interval   {:?}\n  Watchdog          {:?} poll / {:?} stall / {:?} shutdown",
+            source.buffer_us,
+            source.latency_us,
+            processing.eos_timeout,
+            processing.audio_timeout,
+            processing.sensitivity,
+            processing.segmentation,
+            decoding.translates(),
+            worker.drain.timeout,
+            worker.capacity.requests,
+            worker.capacity.results,
+            diagnostics.audio_levels,
+            diagnostics.vad_stats,
+            diagnostics.segment_stats,
+            worker.drain.stats,
+            diagnostics.interval,
+            watchdog.poll_interval,
+            watchdog.stall_timeout,
+            watchdog.shutdown_timeout,
+        );
+    }
+    if output.enabled(Level::Debug) {
+        let file = file
+            .loaded_from
+            .as_ref()
+            .map_or("none".into(), |path| format!("{path:?}"));
+        let environment = if environment.is_empty() {
+            "none".into()
+        } else {
+            environment.join(", ")
+        };
+        let _ = write!(
+            report,
+            "\n\nConfiguration sources\n  TOML file         {file}\n  Environment       {environment}"
+        );
+        for (label, cli, toml) in capture_sources {
+            let origin = if cli {
+                "CLI"
+            } else if toml {
+                "TOML"
+            } else {
+                "default"
+            };
+            let _ = write!(report, "\n  {label:<17} {origin}");
+        }
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

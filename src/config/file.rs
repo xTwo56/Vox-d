@@ -13,6 +13,8 @@ use std::{
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct File {
+    #[serde(skip)]
+    pub loaded_from: Option<PathBuf>,
     pub capture: Capture,
     pub vad: Vad,
     pub segmentation: Segmentation,
@@ -93,14 +95,24 @@ impl File {
             Err(err) if optional && err.kind() == io::ErrorKind::NotFound => {
                 return Ok(Self::default());
             }
-            Err(err) => return Err(format!("read configuration {}: {err}", path.display())),
+            Err(err) => {
+                output.error_detail(&err);
+                return Err(format!(
+                    "read configuration {}: {err}\nHint: Check the path and read permissions.",
+                    path.display()
+                ));
+            }
         };
-        let settings = toml::from_str(&contents)
-            .map_err(|err| format!("parse configuration {}: {err}", path.display()))?;
+        let mut settings: Self = toml::from_str(&contents)
+            .map_err(|err| {
+                output.error_detail(&err);
+                format!("parse configuration {}: {}\nHint: Check the TOML against `voxd config --print-default`.", path.display(), err.message())
+            })?;
         output.diagnostic(
             Level::Verbose,
             format_args!("Loaded configuration {}", path.display()),
         );
+        settings.loaded_from = Some(path.to_path_buf());
         Ok(settings)
     }
 }
@@ -116,6 +128,7 @@ pub(crate) fn default_toml() -> Result<String, String> {
     let drain = InferenceWorker::default().drain;
     let decoding = asr::Config::default();
     let defaults = File {
+        loaded_from: None,
         capture: Capture::default(),
         vad: Vad {
             mode: Some(processing.sensitivity as i64),
@@ -154,7 +167,7 @@ pub(crate) fn default_toml() -> Result<String, String> {
     ))
 }
 
-pub(crate) fn init(explicit: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn init(explicit: Option<&Path>, output: Output) -> Result<PathBuf, String> {
     let path = explicit
         .map(Path::to_path_buf)
         .or_else(default_path)
@@ -169,8 +182,12 @@ pub(crate) fn init(explicit: Option<&Path>) -> Result<PathBuf, String> {
         .create_new(true)
         .open(&path)
         .map_err(|err| {
+            output.error_detail(&err);
             if err.kind() == io::ErrorKind::AlreadyExists {
-                format!("configuration already exists: {}", path.display())
+                format!(
+                    "configuration already exists: {}\nHint: Choose another path with --config.",
+                    path.display()
+                )
             } else {
                 format!("create configuration {}: {err}", path.display())
             }

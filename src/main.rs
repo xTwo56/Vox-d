@@ -3,6 +3,7 @@ use std::{
     ffi::{OsStr, OsString},
     process::ExitCode,
 };
+mod help;
 mod output;
 use output::{Level, Output};
 
@@ -13,31 +14,9 @@ mod daemon_lock;
 #[cfg(target_os = "linux")]
 mod devices;
 
-const USAGE: &str =
-    "Usage: voxd [--help | --version | devices | config | capture | listen | daemon | transcribe]
-       voxd <config|capture> [--device <id>] [--sample-rate <hz>] [--channels <count>]
-                   [--sample-format <format>]
-
-       voxd daemon [listen options]
-                   Run in the foreground and discard transcripts.
-       voxd listen [--device <id>] [--sample-rate <hz>] [--channels <count>]
-                   [--sample-format <format>] [--model <ggml-file>]
-                   [--language <auto|code>] [--threads <count>] [--translate | --no-translate]
-       voxd transcribe [--model <ggml-file>] [--language <auto|code>]
-                       [--threads <count>] [--translate | --no-translate] <audio.wav>
-       voxd config --resolved [capture options]
-       voxd config [--init | --print-default] [--config <path>]
-       Use --config <path> before or after an audio command to select a TOML file.
-       VOXD_ASR_MODEL supplies the default model path.
-
-Global options before or after a command:
-  -v, --verbose   Show progress and timing. Repeat for debug details (-vv).
-  -q, --quiet     Suppress optional diagnostics. Conflicts with --verbose.
-      --no-color  Disable terminal colours (also NO_COLOR).
-
-Press Ctrl+C to stop capture and drain accepted transcripts.
-Use device IDs from `voxd devices`.
-Sample formats: i16, i24, i32, u8, f32 (Pulse source caps).";
+fn general_help(output: Output) -> Result<(), String> {
+    output.result(format_args!("{}\n\n{}\n", help::USAGE, help::GLOBAL))
+}
 
 fn main() -> ExitCode {
     let (output, args) = Output::parse(env::args_os().skip(1));
@@ -79,9 +58,24 @@ fn dispatch(output: Output, mut args: impl Iterator<Item = OsString>) -> Result<
         option = args.next();
     }
     let Some(option) = option.as_deref() else {
-        return output.result(format_args!("{USAGE}\n"));
+        return general_help(output);
     };
 
+    let args: Vec<_> = args.collect();
+    if let Some(name) = option.to_str()
+        && let Some((usage, section, more)) = help::command(name)
+        && wants_help(&args)
+    {
+        return output.result(format_args!(
+            "Usage: voxd {name}{}{usage}\n\n{section}{}{}\n\n{}\n",
+            if usage.is_empty() { "" } else { " " },
+            if more.is_empty() { "" } else { "\n\n" },
+            more,
+            help::GLOBAL
+        ));
+    }
+
+    let mut args = args.into_iter();
     #[cfg(target_os = "linux")]
     if matches!(
         option.to_str(),
@@ -102,7 +96,7 @@ fn dispatch(output: Output, mut args: impl Iterator<Item = OsString>) -> Result<
         );
     }
     if option != "config" && option != "capture" {
-        if option != "--help" && option != "--version" && option != "devices" {
+        if option != "--help" && option != "-h" && option != "--version" && option != "devices" {
             return unexpected_argument(option);
         }
         if let Some(arg) = args.next() {
@@ -112,14 +106,38 @@ fn dispatch(output: Output, mut args: impl Iterator<Item = OsString>) -> Result<
     if option == "devices" || option == "config" || option == "capture" {
         Err("audio commands require Linux with GStreamer".into())
     } else if option == "--version" {
-        output.result(format_args!("voxd {}\n", env!("CARGO_PKG_VERSION")))
+        output.result(format_args!("voxd {}\n", env!("CARGO_PKG_VERSION")))?;
+        if output.enabled(Level::Verbose) {
+            output.result(format_args!(
+                "  Target OS           {}\n  Target architecture {}\n  Debug assertions    {}\n",
+                env::consts::OS,
+                env::consts::ARCH,
+                cfg!(debug_assertions)
+            ))?;
+        }
+        Ok(())
     } else {
-        output.result(format_args!("{USAGE}\n"))
+        general_help(output)
     }
 }
 
+fn wants_help(args: &[OsString]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--help" || arg == "-h" {
+            return true;
+        }
+        if takes_value(arg) {
+            args.next();
+        }
+    }
+    false
+}
+
 fn unexpected_argument(arg: &OsStr) -> Result<(), String> {
-    Err(format!("unexpected argument {arg:?}\n{USAGE}"))
+    Err(format!(
+        "unexpected argument {arg:?}\nHint: Run `voxd --help` for usage."
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -140,15 +158,18 @@ fn run_audio_command(
         }
         return match mode {
             ConfigMode::Init => {
-                let path = file::init(path)?;
-                output.result(format_args!("Created configuration {}\n", path.display()))
+                let path = file::init(path, output)?;
+                output.result(format_args!(
+                    "Created configuration at {}\n",
+                    path.display()
+                ))
             }
             _ => output.result(format_args!("{}", file::default_toml()?)),
         };
     }
     let file = config::file::File::load(path, output)?;
     if matches!(mode, ConfigMode::Resolved) {
-        let report = config::inspect_resolved(args, &file, |key| env::var_os(key))?;
+        let report = config::inspect_resolved(args, &file, |key| env::var_os(key), output)?;
         return output.result(format_args!("{report}\n"));
     }
     use voxd::runtime::Mode;

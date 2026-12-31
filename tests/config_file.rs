@@ -217,6 +217,7 @@ fn resolved_config_shows_effective_values_without_audio_or_a_model() {
         .env("VOXD_AUDIO_LEVELS", "0")
         .args([
             "config",
+            "-v",
             "--channels",
             "2",
             "--sample-rate",
@@ -228,16 +229,20 @@ fn resolved_config_shows_effective_values_without_audio_or_a_model() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{:?}", output.stderr);
-    assert!(output.stderr.is_empty());
     let report = String::from_utf8(output.stdout).unwrap();
     for expected in [
         "Resolved configuration",
-        "device=default sample_rate=44100 channels=2 sample_format=auto",
-        "vad: mode=Quality",
-        "padding_ms=0",
-        "model=\"missing.bin\" language=fr threads=native default translate=false",
-        "worker: drain_ms=0 stats=false",
-        "diagnostics: audio_levels=false",
+        "Device           system default",
+        "Sample rate      44100 Hz",
+        "Channels         2",
+        "VAD mode          Quality",
+        "Trailing padding  0 ms",
+        "ASR model        \"missing.bin\"",
+        "ASR language     fr",
+        "Threads           native default",
+        "Translate         false",
+        "Drain timeout     0ns",
+        "Audio levels      false",
     ] {
         assert!(report.contains(expected), "{report}");
     }
@@ -659,7 +664,7 @@ fn verbosity_keeps_resolved_output_plain_and_separate() {
     };
     let normal = run(&[], &[]);
     assert!(normal.stderr.is_empty());
-    assert!(String::from_utf8_lossy(&normal.stdout).contains("audio_levels=true vad_stats=true"));
+    assert!(!String::from_utf8_lossy(&normal.stdout).contains("Diagnostics"));
     for (before, after, expected) in [
         (&["-q"][..], &[][..], ""),
         (&[][..], &["--quiet", "--no-color"], ""),
@@ -677,7 +682,20 @@ fn verbosity_keeps_resolved_output_plain_and_separate() {
         ),
     ] {
         let result = run(before, after);
-        assert_eq!(result.stdout, normal.stdout);
+        if expected.is_empty() {
+            assert_eq!(result.stdout, normal.stdout);
+        } else {
+            let report = String::from_utf8(result.stdout).unwrap();
+            assert!(report.contains("Audio levels      true"));
+            assert!(report.contains("VAD statistics    true"));
+            assert_eq!(
+                report.contains("Configuration sources"),
+                expected.starts_with("Checking")
+            );
+            if expected.starts_with("Checking") {
+                assert!(report.contains("VOXD_AUDIO_LEVELS") && report.contains("settings.toml"));
+            }
+        }
         assert_eq!(result.stderr, expected.as_bytes());
     }
 }
@@ -693,7 +711,7 @@ fn output_options_do_not_steal_values_or_mask_missing_paths() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(out.stderr.is_empty());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("channels=2"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Channels         2"));
     failure(
         dir.cli()
             .args(["transcribe", "--model", "--verbose", "input.wav"])
@@ -701,4 +719,36 @@ fn output_options_do_not_steal_values_or_mask_missing_paths() {
             .unwrap(),
         &["--model requires a path"],
     );
+}
+
+#[test]
+fn default_toml_is_identical_and_config_errors_add_verbose_context() {
+    let dir = TestDir::new();
+    let print = |flags: &[&str]| {
+        dir.cli()
+            .args(["config", "--print-default"])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let normal = print(&[]);
+    assert!(normal.status.success());
+    for flags in ["-q", "-v", "-vv"] {
+        let out = print(&[flags]);
+        assert!(out.status.success() && out.stderr.is_empty());
+        assert_eq!(out.stdout, normal.stdout);
+    }
+    dir.write("broken.toml", "[asr]\nunknown = true\n");
+    for flag in ["-q", "-v", "-vv"] {
+        let out = dir
+            .cli()
+            .args(["config", "--resolved", "--config", "broken.toml", flag])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains("unknown field") && stderr.contains("Hint:"));
+        assert_eq!(stderr.contains("Cause:"), flag != "-q");
+    }
 }
