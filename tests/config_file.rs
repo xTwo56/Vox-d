@@ -562,6 +562,8 @@ fn daemon_lock_blocks_other_processes_and_recovers_after_sigkill() {
         "state=Starting\n"
     );
 
+    let socket = dir.0.join("voxd/voxd.sock");
+    std::os::unix::net::UnixStream::connect(&socket).unwrap();
     let path = dir.0.join("voxd/daemon.lock");
     let before = fs::metadata(&path).unwrap();
     assert_eq!(before.mode() & 0o777, 0o600);
@@ -593,12 +595,14 @@ fn daemon_lock_blocks_other_processes_and_recovers_after_sigkill() {
 
     holder.0.kill().unwrap();
     assert!(!holder.0.wait().unwrap().success());
+    assert!(socket.exists());
     // The first restart fails at model validation and releases normally.
     for _ in 0..2 {
         failure(
             daemon(&dir, manifest_path()).output().unwrap(),
             &["checksum mismatch"],
         );
+        assert!(!socket.exists());
         assert_eq!(fs::metadata(&path).unwrap().ino(), before.ino());
     }
 }

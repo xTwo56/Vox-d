@@ -14,14 +14,19 @@ use std::{
     path::{Component, Path},
 };
 
-pub(crate) fn acquire() -> Result<Flock<File>, String> {
-    let path = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|path| !path.is_empty())
-        .ok_or("XDG_RUNTIME_DIR must be set for daemon mode")?;
-    acquire_at(Path::new(&path))
+pub(crate) struct Instance {
+    pub directory: File,
+    _lock: Flock<File>,
 }
 
-fn acquire_at(runtime: &Path) -> Result<Flock<File>, String> {
+pub(crate) fn runtime_path() -> Result<std::path::PathBuf, String> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|path| !path.is_empty())
+        .map(Into::into)
+        .ok_or_else(|| "XDG_RUNTIME_DIR must be set for daemon mode".into())
+}
+
+pub(crate) fn directory(runtime: &Path, create: bool) -> Result<File, String> {
     if !runtime.is_absolute()
         || runtime
             .components()
@@ -43,15 +48,22 @@ fn acquire_at(runtime: &Path) -> Result<Flock<File>, String> {
     validate(&runtime_dir, runtime, 0o700, Metadata::is_dir)?;
 
     let app = runtime.join("voxd");
-    match mkdirat(Some(runtime_dir.as_raw_fd()), "voxd", Mode::S_IRWXU) {
-        Ok(()) | Err(Errno::EEXIST) => (),
-        Err(err) => return Err(format!("create daemon directory {}: {err}", app.display())),
+    if create {
+        match mkdirat(Some(runtime_dir.as_raw_fd()), "voxd", Mode::S_IRWXU) {
+            Ok(()) | Err(Errno::EEXIST) => (),
+            Err(err) => return Err(format!("create daemon directory {}: {err}", app.display())),
+        }
     }
     let app_dir = open(Some(&runtime_dir), "voxd", dir_flags, Mode::empty())
         .map_err(|err| format!("open daemon directory {}: {err}", app.display()))?;
     validate(&app_dir, &app, 0o700, Metadata::is_dir)?;
 
-    let path = app.join("daemon.lock");
+    Ok(app_dir)
+}
+
+pub(crate) fn acquire_at(runtime: &Path) -> Result<Instance, String> {
+    let app_dir = directory(runtime, true)?;
+    let path = runtime.join("voxd/daemon.lock");
     let lock = open(
         Some(&app_dir),
         "daemon.lock",
@@ -62,12 +74,17 @@ fn acquire_at(runtime: &Path) -> Result<Flock<File>, String> {
     validate(&lock, &path, 0o600, |meta| {
         meta.is_file() && meta.nlink() == 1
     })?;
-    Flock::lock(lock, FlockArg::LockExclusiveNonblock).map_err(|(_, err)| match err {
-        Errno::EWOULDBLOCK => format!(
-            "a Vox-d daemon is already running (lock held at {})",
-            path.display()
-        ),
-        _ => format!("acquire daemon lock {}: {err}", path.display()),
+    let lock =
+        Flock::lock(lock, FlockArg::LockExclusiveNonblock).map_err(|(_, err)| match err {
+            Errno::EWOULDBLOCK => format!(
+                "a Vox-d daemon is already running (lock held at {})",
+                path.display()
+            ),
+            _ => format!("acquire daemon lock {}: {err}", path.display()),
+        })?;
+    Ok(Instance {
+        directory: app_dir,
+        _lock: lock,
     })
 }
 

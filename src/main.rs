@@ -12,8 +12,6 @@ use output::{Level, Output};
 #[cfg(target_os = "linux")]
 mod config;
 #[cfg(target_os = "linux")]
-mod daemon_lock;
-#[cfg(target_os = "linux")]
 mod devices;
 
 fn general_help(output: Output) -> Result<(), String> {

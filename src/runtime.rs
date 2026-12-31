@@ -366,7 +366,7 @@ pub fn run(
     diagnostic: impl Fn(&str) + Sync,
 ) -> Result<(), String> {
     run_reporting(
-        mode,
+        (mode, None),
         stop,
         drain,
         start,
@@ -378,7 +378,7 @@ pub fn run(
 
 /// CLI entry point with typed events and deferred formatting.
 pub fn run_reporting(
-    mode: Mode,
+    (mode, mut transport): (Mode, Option<crate::ipc::Server>),
     stop: &AtomicBool,
     drain: Drain,
     start: impl FnOnce() -> Result<Worker, String>,
@@ -414,6 +414,9 @@ pub fn run_reporting(
         if lifecycle.stop_requested() {
             return Ok(());
         }
+        if transport.is_some() {
+            diagnostic(Diagnostic::Progress, format_args!("IPC ready (voxd.sock)"));
+        }
         let worker = start()?;
         if lifecycle.stop_requested() {
             return worker
@@ -446,6 +449,14 @@ pub fn run_reporting(
         }
     })();
     lifecycle.stopping();
+    // Join IPC after the audio workers, retaining the lock through final reporting.
+    let result = match transport.as_mut().map(crate::ipc::Server::shutdown) {
+        Some(Err(error)) => Err(match result {
+            Ok(()) => error,
+            Err(original) => format!("{original}; {error}"),
+        }),
+        _ => result,
+    };
     lifecycle.transition(if result.is_ok() {
         State::Stopped
     } else {

@@ -563,7 +563,7 @@ mod lifecycle {
         let (log, messages) = channel();
         let mut output = Vec::new();
         runtime::run_reporting(
-            Mode::Daemon,
+            (Mode::Daemon, None),
             &AtomicBool::new(false),
             stats(),
             || {

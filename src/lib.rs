@@ -2,6 +2,8 @@
 
 pub mod asr;
 pub mod chunk;
+mod daemon_lock;
+pub mod ipc;
 pub mod pipeline;
 pub mod runtime;
 pub mod segmentation;

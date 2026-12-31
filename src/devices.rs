@@ -30,8 +30,8 @@ pub fn continuous(
 ) -> Result<(), String> {
     let stop = runtime::install_stop_handler()?;
     // The guard outlives the capture session and both ASR thread joins.
-    let _daemon_lock = (mode == Mode::Daemon)
-        .then(crate::daemon_lock::acquire)
+    let transport = (mode == Mode::Daemon)
+        .then(|| voxd::ipc::Server::start(stop.clone(), |_, _| 0))
         .transpose()?;
     let mut drain = settings.drain;
     if mode == Mode::Daemon {
@@ -62,7 +62,7 @@ pub fn continuous(
         )?;
     }
     runtime::run_reporting(
-        mode,
+        (mode, transport),
         &stop,
         drain,
         || {
