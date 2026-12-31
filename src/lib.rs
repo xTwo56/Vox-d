@@ -12,6 +12,7 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// Classification is independent of the CLI's presentation and filtering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Diagnostic {
+    Lifecycle,
     Warning,
     InferenceFailure(u64),
     Statistics,

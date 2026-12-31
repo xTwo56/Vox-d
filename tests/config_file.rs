@@ -487,25 +487,35 @@ fn daemon_validates_before_startup_and_reports_model_failure_without_capture() {
         "{stderr}"
     );
 
-    let normal = daemon(&dir, manifest_path()).output().unwrap();
-    assert!(!String::from_utf8_lossy(&normal.stderr).contains("state="));
-    failure(normal, &["checksum mismatch"]);
-    let failure = daemon(&dir, manifest_path())
-        .arg("--verbose")
-        .args(["--language", "en", "--device", "pulse:absent"])
-        .output()
-        .unwrap();
-    assert!(!failure.status.success());
-    assert!(failure.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&failure.stderr);
-    assert!(stderr.contains("checksum mismatch"), "{stderr}");
-    assert_eq!(
-        stderr
+    for flags in [&[][..], &["-q"], &["-v"], &["-vv", "--no-color"]] {
+        let failure = daemon(&dir, manifest_path())
+            .env("GST_DEBUG", "9")
+            .env("VOXD_ASR_STATS", "1")
+            .args(flags)
+            .args(["--language", "en", "--device", "pulse:absent"])
+            .output()
+            .unwrap();
+        assert_eq!(failure.status.code(), Some(1));
+        assert!(failure.stdout.is_empty());
+        assert!(!failure.stderr.contains(&27));
+        let stderr = String::from_utf8_lossy(&failure.stderr);
+        assert!(stderr.contains("checksum mismatch"), "{stderr}");
+        assert!(
+            !stderr.contains("whisper_") && !stderr.contains("ggml_"),
+            "{stderr}"
+        );
+        assert_eq!(stderr.contains("elapsed_ms="), flags.contains(&"-vv"));
+        let states = stderr
             .lines()
             .filter_map(|line| line.strip_prefix("state="))
-            .collect::<Vec<_>>(),
-        ["Starting", "Stopping", "Failed"]
-    );
+            .collect::<Vec<_>>();
+        if flags.contains(&"-q") {
+            assert!(states.is_empty());
+            assert_eq!(stderr.lines().count(), 1);
+        } else {
+            assert_eq!(states, ["Starting", "Stopping", "Failed"]);
+        }
+    }
 }
 
 fn manifest_path() -> PathBuf {

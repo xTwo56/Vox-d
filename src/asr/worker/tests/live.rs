@@ -716,7 +716,10 @@ mod lifecycle {
         )
         .unwrap();
         assert_eq!(
-            messages.try_iter().collect::<Vec<_>>(),
+            messages
+                .try_iter()
+                .filter(|line| line.starts_with("state="))
+                .collect::<Vec<_>>(),
             ["state=Starting", "state=Stopping", "state=Stopped"]
         );
     }
@@ -773,7 +776,10 @@ mod lifecycle {
         );
         assert_eq!(result.unwrap_err(), "model startup failed");
         assert_eq!(
-            messages.try_iter().collect::<Vec<_>>(),
+            messages
+                .try_iter()
+                .filter(|line| line.starts_with("state="))
+                .collect::<Vec<_>>(),
             ["state=Starting", "state=Stopping", "state=Failed"]
         );
     }
@@ -974,7 +980,8 @@ mod sessions {
         let messages = messages.try_iter().collect::<Vec<_>>().join("\n");
         assert_eq!(messages.matches("state=Recovering").count(), 2);
         assert_eq!(messages.matches("state=Running").count(), 3);
-        assert_eq!(messages.matches("Retrying in 30s").count(), 1);
+        assert_eq!(messages.matches("microphone unavailable:").count(), 2);
+        assert_eq!(messages.matches("Microphone recovered").count(), 2);
         assert!(messages.contains("id=3 inference="));
         assert!(!messages.contains("id=1 inference"));
         assert!(messages.contains("discarded=2"));

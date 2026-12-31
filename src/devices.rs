@@ -34,7 +34,16 @@ pub fn continuous(
         .then(crate::daemon_lock::acquire)
         .transpose()?;
     let mut drain = settings.drain;
-    if mode == Mode::Listen {
+    if mode == Mode::Daemon {
+        drain.stats = output.enabled(Level::Verbose);
+        output.diagnostic(
+            Level::Debug,
+            format_args!(
+                "ASR queues: {} requests / {} results; drain timeout {:?}",
+                settings.capacity.requests, settings.capacity.results, drain.timeout
+            ),
+        );
+    } else {
         drain.stats |= output.enabled(Level::Debug);
         output.try_diagnostic(
             Level::Verbose,
@@ -78,7 +87,13 @@ pub fn continuous(
             }
         },
         Listen::new(output),
-        |kind, message| output.report(kind, message),
+        |kind, message| {
+            if mode == Mode::Daemon {
+                output.daemon_report(kind, message);
+            } else {
+                output.report(kind, message);
+            }
+        },
     )
 }
 
@@ -131,6 +146,9 @@ fn execute(
 ) -> Result<(), CaptureError> {
     // Native calls can block. Check for cancellation between startup phases.
     let recovering = live.as_ref().is_some_and(|(_, state)| state.recovering());
+    let daemon = live
+        .as_ref()
+        .is_some_and(|(_, state)| state.daemon_capture());
     let mut cancelled = || {
         stop.load(Ordering::Relaxed)
             || live
@@ -146,6 +164,9 @@ fn execute(
     }
     if cancelled() {
         return Ok(());
+    }
+    if daemon {
+        gst::log::set_active(false);
     }
     let devices = Inputs::open()?;
     if cancelled() {
@@ -176,7 +197,10 @@ fn execute(
     if cancelled() {
         return Ok(());
     }
-    let stream = AudioPipeline::new(source.clone(), &requested)?;
+    let mut stream = AudioPipeline::new(source.clone(), &requested)?;
+    if daemon {
+        stream.redact_errors();
+    }
     if cancelled() {
         return Ok(());
     }
@@ -201,9 +225,6 @@ fn execute(
         }
         return Ok(());
     };
-    let daemon = live
-        .as_ref()
-        .is_some_and(|(_, state)| state.daemon_capture());
     if live.is_none() {
         output.try_diagnostic(
             Level::Normal,
@@ -221,12 +242,11 @@ fn execute(
                 processing.sensitivity
             ),
         )?;
-    } else if !daemon {
+    } else {
         output.try_diagnostic(Level::Verbose, format_args!("Microphone  {}", mic.name))?;
     }
-    let detail = if daemon { Level::Verbose } else { Level::Debug };
-    if !recovering && output.enabled(detail) {
-        output.try_diagnostic(detail, format_args!("{}", selected()))?;
+    if !recovering && output.enabled(Level::Debug) {
+        output.try_diagnostic(Level::Debug, format_args!("{}", selected()))?;
     }
     capture(
         stream,
@@ -402,7 +422,11 @@ fn capture(
     let mut segmenter = Segmenter::new(processing.segmentation);
     let output = session.output;
     let options = &processing.diagnostics;
-    let enabled = output.enabled(Level::Normal);
+    let enabled = output.enabled(if daemon {
+        Level::Verbose
+    } else {
+        Level::Normal
+    });
     let mut vad_stats = (enabled && options.vad_stats).then(VadStats::default);
     let mut segment_stats = (enabled && options.segment_stats).then(SegmentStats::default);
     let mut levels = (enabled && options.audio_levels).then(AudioLevels::default);
@@ -446,7 +470,7 @@ fn capture(
             }
             for msg in devices.iter().take(64) {
                 if let gst::MessageView::Error(_) = msg.view() {
-                    return Err(pipeline::failure(&msg));
+                    return Err(pipeline::failure(&msg, daemon));
                 }
                 if let gst::MessageView::DeviceRemoved(m) = msg.view() {
                     let removed = m.device();
@@ -492,22 +516,11 @@ fn capture(
                         if !caps.is_fixed() {
                             return Err(format!("unfixed negotiated source caps: {caps}").into());
                         }
-                        if session
-                            .live
-                            .as_ref()
-                            .is_some_and(|(_, state)| state.recovering())
-                        {
-                            output.try_diagnostic(
-                                Level::Normal,
-                                format_args!("Recovered input: pulse:{id}"),
-                            )?;
-                        }
-                        let detail = if daemon { Level::Verbose } else { Level::Debug };
-                        if output.enabled(detail) {
+                        if output.enabled(Level::Debug) {
                             let buffer = source.property::<i64>("actual-buffer-time");
                             let period = source.property::<i64>("actual-latency-time");
                             output.try_diagnostic(
-                                detail,
+                                Level::Debug,
                                 format_args!(
                                     "Negotiated source: {caps}\nVerified downstream: {}\n\
                                      startup_ms={} source_buffer_us={buffer} source_period_us={period}",
@@ -611,7 +624,8 @@ fn capture(
         .map(|completed| session.complete(completed, &mut segment_stats))
         .transpose();
 
-    let totals = output.enabled(stats_level).then(|| {
+    let summary_level = if daemon { Level::Verbose } else { stats_level };
+    let totals = output.enabled(summary_level).then(|| {
         let mut totals = stats(
             &stream,
             "Final",
@@ -646,7 +660,7 @@ fn capture(
         && (result.is_ok() || segment_stats.is_some())
     {
         output.try_diagnostic(
-            stats_level,
+            summary_level,
             format_args!("{totals}\nshutdown_ms={shutdown_ms}"),
         )
     } else {
@@ -846,6 +860,18 @@ mod tests {
     use std::ffi::OsString;
 
     #[test]
+    fn daemon_bus_errors_keep_recovery_category_and_redact_details() {
+        gst::init().unwrap();
+        let msg = gst::message::Error::builder(gst::ResourceError::Read, "private samples")
+            .debug("private transcript")
+            .build();
+        let err = pipeline::failure(&msg, true);
+        assert!(matches!(err, CaptureError::Unavailable(_)));
+        assert!(!String::from(err).contains("private"));
+        assert!(String::from(pipeline::failure(&msg, false)).contains("private transcript"));
+    }
+
+    #[test]
     fn device_list_adds_ids_and_capabilities_at_each_level() {
         gst::init().unwrap();
         let mut inputs = [mic("usb", true), mic("laptop", false)];
@@ -983,7 +1009,7 @@ mod tests {
         ] {
             let msg = gst::message::Error::new(kind, "same message");
             assert!(matches!(
-                pipeline::failure(&msg),
+                pipeline::failure(&msg, false),
                 CaptureError::Unavailable(_)
             ));
         }
@@ -993,7 +1019,10 @@ mod tests {
             gst::message::Error::new(gst::CoreError::Negotiation, "same message"),
             gst::message::Error::new(gst::StreamError::Format, "same message"),
         ] {
-            assert!(matches!(pipeline::failure(&msg), CaptureError::Fatal(_)));
+            assert!(matches!(
+                pipeline::failure(&msg, false),
+                CaptureError::Fatal(_)
+            ));
         }
     }
 

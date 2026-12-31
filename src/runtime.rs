@@ -87,6 +87,7 @@ pub struct Lifecycle<'a> {
 const INITIAL: Duration = Duration::from_secs(1);
 const MAX_DELAY: Duration = Duration::from_secs(30);
 const STABLE: Duration = Duration::from_secs(30);
+const RECOVERY_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 const CONTROL_POLL: Duration = Duration::from_millis(50);
 
 fn retry_delay(previous: Duration, running_for: Duration) -> Duration {
@@ -94,6 +95,29 @@ fn retry_delay(previous: Duration, running_for: Duration) -> Duration {
         INITIAL
     } else {
         (previous * 2).clamp(INITIAL, MAX_DELAY)
+    }
+}
+
+#[derive(Default)]
+struct RecoveryReports {
+    last: Option<Instant>,
+    suppressed: u64,
+}
+
+impl RecoveryReports {
+    fn observe_failure(&mut self, first: bool, now: Instant) -> Option<u64> {
+        if first {
+            *self = Self::default();
+        }
+        if self
+            .last
+            .is_none_or(|last| now.duration_since(last) >= RECOVERY_REPORT_INTERVAL)
+        {
+            self.last = Some(now);
+            return Some(std::mem::take(&mut self.suppressed));
+        }
+        self.suppressed += 1;
+        None
     }
 }
 
@@ -123,6 +147,9 @@ impl Lifecycle<'_> {
     /// are both available. Shutdown during negotiation skips Running.
     pub fn ready(&mut self) {
         if !self.stop_requested() && matches!(self.state, State::Starting | State::Recovering) {
+            if self.recovering() {
+                (self.diagnostic)(Diagnostic::Lifecycle, format_args!("Microphone recovered"));
+            }
             self.running_since = Some(Instant::now());
             self.transition(State::Running);
             if let Some(reply) = self.resume.take() {
@@ -212,6 +239,7 @@ impl Lifecycle<'_> {
     ) -> Result<(), String> {
         self.requests = Some(requests);
         let mut previous = Duration::ZERO;
+        let mut recovery_reports = RecoveryReports::default();
         loop {
             if self.stop_requested() {
                 return Ok(());
@@ -236,14 +264,25 @@ impl Lifecycle<'_> {
                     if first {
                         self.transition(State::Recovering);
                     }
-                    if first || delay != previous {
-                        (self.diagnostic)(
-                            Diagnostic::Warning,
-                            format_args!(
-                                "microphone unavailable: {}. Retrying in {delay:?}",
-                                reason.lines().next().unwrap_or("input lost")
-                            ),
-                        );
+                    if let Some(suppressed) =
+                        recovery_reports.observe_failure(first, Instant::now())
+                    {
+                        let reason = reason.lines().next().unwrap_or("input lost");
+                        if first {
+                            (self.diagnostic)(
+                                Diagnostic::Warning,
+                                format_args!(
+                                    "microphone unavailable: {reason}. Retrying in {delay:?}"
+                                ),
+                            );
+                        } else {
+                            (self.diagnostic)(
+                                Diagnostic::Warning,
+                                format_args!(
+                                    "microphone still unavailable after {suppressed} unreported failures: {reason}. Retrying in {delay:?}"
+                                ),
+                            );
+                        }
                     }
                     wait(self, live, delay)?;
                     previous = delay;
@@ -347,9 +386,17 @@ pub fn run_reporting(
     transcripts: impl crate::asr::worker::TranscriptSink,
     diagnostic: impl Fn(Diagnostic, std::fmt::Arguments<'_>) + Sync,
 ) -> Result<(), String> {
+    let started = Instant::now();
     let observe = |state| {
         if mode == Mode::Daemon {
-            diagnostic(Diagnostic::Progress, format_args!("state={state:?}"));
+            diagnostic(
+                Diagnostic::Debug,
+                format_args!(
+                    "lifecycle transition={state:?} elapsed_ms={}",
+                    started.elapsed().as_millis()
+                ),
+            );
+            diagnostic(Diagnostic::Lifecycle, format_args!("state={state:?}"));
         }
     };
     let mut lifecycle = Lifecycle {
@@ -410,6 +457,31 @@ pub fn run_reporting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_reports_first_failure_and_periodic_count() {
+        let start = Instant::now();
+        let mut reports = RecoveryReports::default();
+        assert_eq!(reports.observe_failure(true, start), Some(0));
+        for elapsed in [1, 3, 7, 15, 31] {
+            assert_eq!(
+                reports.observe_failure(false, start + Duration::from_secs(elapsed)),
+                None
+            );
+        }
+        assert_eq!(
+            reports.observe_failure(false, start + RECOVERY_REPORT_INTERVAL),
+            Some(5)
+        );
+        assert_eq!(
+            reports.observe_failure(false, start + Duration::from_secs(61)),
+            None
+        );
+        assert_eq!(
+            reports.observe_failure(true, start + Duration::from_secs(62)),
+            Some(0)
+        );
+    }
 
     #[test]
     fn only_stable_capture_resets_backoff() {

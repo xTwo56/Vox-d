@@ -54,6 +54,7 @@ pub fn element(name: &str) -> Result<gst::Element, String> {
 }
 
 pub struct AudioPipeline {
+    redact_errors: bool,
     pipeline: gst::Pipeline,
     bus: gst::Bus,
     source: gst::Element,
@@ -118,6 +119,7 @@ impl AudioPipeline {
             .map_err(|e| format!("cannot link requested source {requested} to {expected}: {e}"))?;
         let bus = pipeline.bus().ok_or("missing pipeline bus")?;
         Ok(Self {
+            redact_errors: false,
             pipeline,
             bus,
             source,
@@ -131,6 +133,11 @@ impl AudioPipeline {
         })
     }
 
+    /// Daemon bus diagnostics expose error categories only.
+    pub fn redact_errors(&mut self) {
+        self.redact_errors = true;
+    }
+
     pub fn start(&self) -> Result<(), CaptureError> {
         self.pipeline
             .set_state(gst::State::Playing)
@@ -138,7 +145,7 @@ impl AudioPipeline {
             .map_err(|e| {
                 self.bus
                     .pop_filtered(&[gst::MessageType::Error])
-                    .map(|m| failure(&m))
+                    .map(|m| failure(&m, self.redact_errors))
                     .unwrap_or_else(|| format!("cannot start pipeline: {e}").into())
             })
     }
@@ -182,7 +189,7 @@ impl AudioPipeline {
     pub fn poll(&mut self) -> Result<Delivery, CaptureError> {
         for message in self.bus.iter().take(64) {
             match message.view() {
-                MessageView::Error(_) => return Err(failure(&message)),
+                MessageView::Error(_) => return Err(failure(&message, self.redact_errors)),
                 MessageView::Eos(_) => self.eos = true,
                 MessageView::Latency(_) => self
                     .pipeline
@@ -251,17 +258,22 @@ impl AudioPipeline {
     }
 }
 
-pub fn failure(message: &gst::MessageRef) -> CaptureError {
+pub fn failure(message: &gst::MessageRef, redact: bool) -> CaptureError {
     use gst::ResourceError;
     if let MessageView::Error(err) = message.view() {
-        let detail = format!(
-            "{}: {} ({})",
-            err.src()
-                .map(|s| s.path_string().to_string())
-                .unwrap_or_default(),
-            err.error(),
-            err.debug().as_deref().unwrap_or("no details")
-        );
+        let detail = if redact {
+            let error = err.error();
+            format!("audio backend error ({})", error.domain().as_str())
+        } else {
+            format!(
+                "{}: {} ({})",
+                err.src()
+                    .map(|s| s.path_string().to_string())
+                    .unwrap_or_default(),
+                err.error(),
+                err.debug().as_deref().unwrap_or("no details")
+            )
+        };
         match err.error().kind::<ResourceError>() {
             Some(
                 ResourceError::NotFound

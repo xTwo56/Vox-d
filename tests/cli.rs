@@ -283,3 +283,51 @@ fn command_help_and_verbose_version_are_plain_results() {
     assert!(version.starts_with(concat!("voxd ", env!("CARGO_PKG_VERSION"), "\n")));
     assert!(version.contains(std::env::consts::ARCH));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn command_output_contract_with_redirected_streams_at_each_verbosity() {
+    for verbosity in [None, Some("-q"), Some("-v"), Some("-vv")] {
+        for (args, succeeds, expected) in [
+            (&["devices", "--help"][..], true, "Usage: voxd devices"),
+            (&["devices", "--invalid"], false, "unexpected argument"),
+            (&["config", "--resolved"], true, "Resolved configuration"),
+            (
+                &["capture", "--channels", "0"],
+                false,
+                "invalid channel count",
+            ),
+            (&["listen"], false, "provide --model"),
+            (&["transcribe"], false, "WAV file"),
+            (&["daemon"], false, "provide --model"),
+        ] {
+            let result = cli()
+                .args(args)
+                .args(verbosity)
+                .arg("--no-color")
+                .env("NO_COLOR", "1")
+                .output()
+                .unwrap();
+            assert_eq!(
+                result.status.code(),
+                Some(if succeeds { 0 } else { 1 }),
+                "{args:?}"
+            );
+            assert!(
+                !result.stdout.contains(&27) && !result.stderr.contains(&27),
+                "{args:?}"
+            );
+            assert!(!result.stderr.contains(&b'\r'), "{args:?}");
+            let stream = if succeeds {
+                &result.stdout
+            } else {
+                assert!(result.stdout.is_empty(), "{args:?}");
+                &result.stderr
+            };
+            assert!(
+                String::from_utf8_lossy(stream).contains(expected),
+                "{args:?}: {result:?}"
+            );
+        }
+    }
+}

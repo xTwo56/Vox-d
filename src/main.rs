@@ -201,7 +201,25 @@ fn run(config: config::Config, output: Output) -> Result<(), String> {
             asr,
             worker,
             processing,
-        } => return devices::continuous(mode, source, asr, worker, processing, output),
+        } => {
+            if mode == voxd::runtime::Mode::Daemon {
+                // SAFETY: This is the CLI main thread before the signal
+                // handler, ASR worker or any GStreamer code starts threads.
+                // Disable native output before GStreamer reads its settings.
+                unsafe {
+                    env::set_var("GST_DEBUG", "0");
+                    env::remove_var("GST_DEBUG_FILE");
+                    env::remove_var("GST_TRACERS");
+                }
+                // A backend panic may carry arbitrary data. Worker joins still
+                // report failure through the existing runtime error path.
+                std::panic::set_hook(Box::new(move |_| {
+                    output.error(format_args!("daemon thread panicked"));
+                }));
+            }
+            return devices::continuous(mode, source, asr, worker, processing, output);
+        }
+
         Config::Transcribe { input, asr } => (input, asr),
     };
     let engine = Recognizer::load_with_config(&asr.model, asr.decoding)?;

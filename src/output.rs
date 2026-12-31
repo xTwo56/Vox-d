@@ -146,12 +146,22 @@ impl Output {
     }
 
     #[cfg(target_os = "linux")]
+    pub fn daemon_report(self, kind: voxd::Diagnostic, message: fmt::Arguments<'_>) {
+        let level = match kind {
+            voxd::Diagnostic::Statistics => Level::Verbose,
+            _ => Self::threshold(kind),
+        };
+        self.diagnostic(level, message);
+    }
+
+    #[cfg(target_os = "linux")]
     fn threshold(kind: voxd::Diagnostic) -> Level {
         use voxd::Diagnostic;
         match kind {
-            Diagnostic::Warning | Diagnostic::InferenceFailure(_) | Diagnostic::Statistics => {
-                Level::Normal
-            }
+            Diagnostic::Lifecycle
+            | Diagnostic::Warning
+            | Diagnostic::InferenceFailure(_)
+            | Diagnostic::Statistics => Level::Normal,
             Diagnostic::Progress => Level::Verbose,
             Diagnostic::Debug => Level::Debug,
         }
