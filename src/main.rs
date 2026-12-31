@@ -5,6 +5,8 @@ use std::{
 };
 mod help;
 mod output;
+#[cfg(target_os = "linux")]
+mod presentation;
 use output::{Level, Output};
 
 #[cfg(target_os = "linux")]
@@ -204,16 +206,10 @@ fn run(config: config::Config, output: Output) -> Result<(), String> {
     };
     let engine = Recognizer::load_with_config(&asr.model, asr.decoding)?;
     let result = engine.transcribe_file(&input)?;
-    output.try_diagnostic(
-        Level::Verbose,
-        format_args!(
-            "source_start={:?} source_end={:?} inference={:?} language={}",
-            result.start,
-            result.end,
-            result.inference,
-            result.language.unwrap_or("none")
-        ),
-    )?;
+    if output.enabled(Level::Verbose) {
+        let summary = presentation::summary(&input, &asr, &result, output.enabled(Level::Debug));
+        output.try_diagnostic(Level::Verbose, format_args!("{summary}"))?;
+    }
     if !result.is_empty() {
         output.result(format_args!("{}\n", result.text))?;
     }

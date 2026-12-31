@@ -344,7 +344,7 @@ pub fn run_reporting(
     drain: Drain,
     start: impl FnOnce() -> Result<Worker, String>,
     capture: impl FnOnce(&mut Live<'_>, &mut Lifecycle<'_>) -> Result<(), String>,
-    transcripts: impl Write + Send,
+    transcripts: impl crate::asr::worker::TranscriptSink,
     diagnostic: impl Fn(Diagnostic, std::fmt::Arguments<'_>) + Sync,
 ) -> Result<(), String> {
     let observe = |state| {

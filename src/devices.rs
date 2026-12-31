@@ -1,5 +1,6 @@
 use crate::config::{Asr, Audio, InferenceWorker, Processing, Source, Watchdog};
 use crate::output::{Level, Output};
+use crate::presentation::{Listen, REFRESH, Reading, Status};
 use gst::prelude::*;
 use std::{
     io::{self, Write},
@@ -32,16 +33,37 @@ pub fn continuous(
     let _daemon_lock = (mode == Mode::Daemon)
         .then(crate::daemon_lock::acquire)
         .transpose()?;
+    let mut drain = settings.drain;
+    if mode == Mode::Listen {
+        drain.stats |= output.enabled(Level::Debug);
+        output.try_diagnostic(
+            Level::Verbose,
+            format_args!(
+                "Model       {}\nDecoder     {}",
+                asr.model.display(),
+                asr.decoding
+            ),
+        )?;
+        output.try_diagnostic(
+            Level::Debug,
+            format_args!(
+                "ASR capacity  {} requests / {} results",
+                settings.capacity.requests, settings.capacity.results
+            ),
+        )?;
+    }
     runtime::run_reporting(
         mode,
         &stop,
-        settings.drain,
+        drain,
         || {
             Worker::start(asr.model, asr.decoding, settings.capacity)
                 .map_err(|e| format!("ASR startup failed: {e:?}"))
         },
         |live, lifecycle| {
-            output.try_diagnostic(Level::Verbose, format_args!("ASR ready"))?;
+            if mode == Mode::Daemon {
+                output.try_diagnostic(Level::Verbose, format_args!("ASR ready"))?;
+            }
             let audio = Audio::Capture(source, processing);
             let capture = |live: &mut Live<'_>, lifecycle: &mut Lifecycle<'_>| {
                 execute(&audio, output, &stop, &|| {}, Some((live, lifecycle)))
@@ -55,7 +77,7 @@ pub fn continuous(
                 }
             }
         },
-        output.stdout(),
+        Listen::new(output),
         |kind, message| output.report(kind, message),
     )
 }
@@ -179,8 +201,32 @@ fn execute(
         }
         return Ok(());
     };
-    if !recovering && output.enabled(Level::Verbose) {
-        output.try_diagnostic(Level::Verbose, format_args!("{}", selected()))?;
+    let daemon = live
+        .as_ref()
+        .is_some_and(|(_, state)| state.daemon_capture());
+    if live.is_none() {
+        output.try_diagnostic(
+            Level::Normal,
+            format_args!(
+                "Microphone  {}\nAudio       {} Hz mono, signed 16-bit PCM, {} ms frames",
+                mic.name,
+                voxd::SAMPLE_RATE,
+                CHUNK_SAMPLES * 1000 / voxd::SAMPLE_RATE as usize
+            ),
+        )?;
+        output.try_diagnostic(
+            Level::Verbose,
+            format_args!(
+                "Backend     GStreamer PulseAudio\nVAD         WebRTC {:?}",
+                processing.sensitivity
+            ),
+        )?;
+    } else if !daemon {
+        output.try_diagnostic(Level::Verbose, format_args!("Microphone  {}", mic.name))?;
+    }
+    let detail = if daemon { Level::Verbose } else { Level::Debug };
+    if !recovering && output.enabled(detail) {
+        output.try_diagnostic(detail, format_args!("{}", selected()))?;
     }
     capture(
         stream,
@@ -365,6 +411,11 @@ fn capture(
     } else {
         Level::Debug
     };
+    let measure = session.live.is_none() && output.enabled(Level::Verbose);
+    let mut status = None;
+    let mut refreshed = None;
+    let mut meter = AudioLevels::default();
+    let mut total_levels = AudioLevels::default();
     let mut last = start;
     let mut report = start;
     let mut shutdown = None;
@@ -424,7 +475,16 @@ fn capture(
                     let chunk = &classified.chunk;
                     last = Instant::now();
                     last_pts = chunk.pts;
-                    if let Some(levels) = &mut levels {
+                    if measure {
+                        // Scan PCM once even when optional level statistics are enabled.
+                        let mut frame = AudioLevels::default();
+                        frame.observe(&chunk.samples);
+                        meter.merge(&frame);
+                        total_levels.merge(&frame);
+                        if let Some(levels) = &mut levels {
+                            levels.merge(&frame);
+                        }
+                    } else if let Some(levels) = &mut levels {
                         levels.observe(&chunk.samples);
                     }
                     if chunk.sequence == 0 {
@@ -442,11 +502,12 @@ fn capture(
                                 format_args!("Recovered input: pulse:{id}"),
                             )?;
                         }
-                        if output.enabled(Level::Verbose) {
+                        let detail = if daemon { Level::Verbose } else { Level::Debug };
+                        if output.enabled(detail) {
                             let buffer = source.property::<i64>("actual-buffer-time");
                             let period = source.property::<i64>("actual-latency-time");
                             output.try_diagnostic(
-                                Level::Verbose,
+                                detail,
                                 format_args!(
                                     "Negotiated source: {caps}\nVerified downstream: {}\n\
                                      startup_ms={} source_buffer_us={buffer} source_period_us={period}",
@@ -458,7 +519,32 @@ fn capture(
                         if let Some((live, lifecycle)) = &mut session.live {
                             live.check()?;
                             lifecycle.ready();
+                            if !daemon && !lifecycle.stop_requested() {
+                                output.try_diagnostic(
+                                    Level::Normal,
+                                    format_args!("Listening... Press Ctrl+C to stop."),
+                                )?;
+                            }
+                        } else {
+                            status = Status::start(output)?;
                         }
+                    }
+                    if let Some(display) = &status
+                        && refreshed.is_none_or(|time| last.duration_since(time) >= REFRESH)
+                    {
+                        let window = std::mem::take(&mut meter);
+                        display.update(Reading {
+                            elapsed: last.duration_since(start),
+                            speech: classified.speech,
+                            rms: window.reading().map(|(rms, _)| rms),
+                            queued: stream.sink().current_level_buffers(),
+                            dropped: stream.sink().dropped(),
+                            gaps: stream.gaps(),
+                            discontinuities: stream.discontinuities(),
+                            chunks: stream.chunks(),
+                            pts: last_pts,
+                        });
+                        refreshed = Some(last);
                     }
                     if let Some(completed) = segmenter.push(classified) {
                         session.complete(completed, &mut segment_stats)?;
@@ -488,7 +574,7 @@ fn capture(
                 if !daemon {
                     check_route(source, id, false)?;
                 }
-                if output.enabled(stats_level) {
+                if status.is_none() && output.enabled(stats_level) {
                     let mut line = stats(
                         &stream,
                         "Capture",
@@ -538,17 +624,30 @@ fn capture(
         }
         totals
     });
+    let elapsed = start.elapsed();
+    let dropped = measure.then(|| stream.sink().dropped());
     let shutdown_started = shutdown.unwrap_or_else(Instant::now);
     let stopped = stream.stop();
+    let shutdown_ms = shutdown_started.elapsed().as_millis();
+    drop(status);
+    if let Some(dropped) = dropped {
+        output.diagnostic(
+            Level::Verbose,
+            format_args!(
+                "Capture ended  {:.2} s elapsed, {:.2} s of audio, {} dropped buffers, {}",
+                elapsed.as_secs_f64(),
+                stream.chunks() as f64 * CHUNK_SAMPLES as f64 / voxd::SAMPLE_RATE as f64,
+                dropped,
+                crate::presentation::meter(total_levels.reading().map(|(rms, _)| rms))
+            ),
+        );
+    }
     let reported = if let Some(totals) = totals
         && (result.is_ok() || segment_stats.is_some())
     {
         output.try_diagnostic(
             stats_level,
-            format_args!(
-                "{totals}\nshutdown_ms={}",
-                shutdown_started.elapsed().as_millis()
-            ),
+            format_args!("{totals}\nshutdown_ms={shutdown_ms}"),
         )
     } else {
         Ok(())
@@ -601,6 +700,12 @@ struct AudioLevels {
 }
 
 impl AudioLevels {
+    fn merge(&mut self, window: &Self) {
+        self.samples += window.samples;
+        self.sum_squares += window.sum_squares;
+        self.peak = self.peak.max(window.peak);
+    }
+
     fn observe(&mut self, samples: &[i16]) {
         self.samples += samples.len() as u64;
         for &sample in samples {

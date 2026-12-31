@@ -2,7 +2,7 @@
 mod live;
 use super::{Config, Recognizer, Transcript};
 use crate::segmentation::Segment;
-pub use live::{Drain, Live};
+pub use live::{Drain, Live, TranscriptSink};
 use std::{
     cell::Cell,
     path::PathBuf,

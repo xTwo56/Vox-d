@@ -15,6 +15,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The ordered consumer owns delivery and flushes each completed transcript.
+pub trait TranscriptSink: Send {
+    fn deliver(&mut self, id: u64, transcript: &crate::asr::Transcript) -> std::io::Result<()>;
+}
+
+// Keep the original record format for library callers supplying a writer.
+impl<W: Write + Send> TranscriptSink for W {
+    fn deliver(&mut self, id: u64, t: &crate::asr::Transcript) -> std::io::Result<()> {
+        writeln!(
+            self,
+            "[id={id} start_ms={} end_ms={}] {}",
+            t.start.as_millis(),
+            t.end.as_millis(),
+            t.text
+        )?;
+        self.flush()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Drain {
     pub timeout: Duration,
@@ -167,7 +186,7 @@ impl Worker {
         self,
         drain: Drain,
         capture: impl FnOnce(&mut Live<'_>) -> Result<(), String>,
-        output: impl Write + Send,
+        output: impl TranscriptSink,
         diagnostic: &Reporter<'_>,
     ) -> Result<(), String> {
         let delivery = Delivery::default();
@@ -278,7 +297,7 @@ impl Worker {
 
 fn consume(
     results: Receiver<Response>,
-    mut output: impl Write,
+    mut output: impl TranscriptSink,
     diagnostic: &dyn Fn(Diagnostic, std::fmt::Arguments<'_>),
     delivery: &Delivery,
     progress: &Progress,
@@ -307,14 +326,7 @@ fn consume(
                     ),
                 );
                 if output_error.is_none() && !progress.cancel.load(Relaxed) {
-                    let written = writeln!(
-                        output,
-                        "[id={id} start_ms={} end_ms={}] {}",
-                        t.start.as_millis(),
-                        t.end.as_millis(),
-                        t.text
-                    )
-                    .and_then(|_| output.flush());
+                    let written = output.deliver(id, &t);
                     match written {
                         Ok(()) => {
                             delivery.written.fetch_add(1, Relaxed);
