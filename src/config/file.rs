@@ -1,4 +1,5 @@
 use super::{InferenceWorker, Processing};
+use crate::output::{Level, Output};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -72,17 +73,21 @@ pub(crate) struct Diagnostics {
 }
 
 impl File {
-    pub fn load(explicit: Option<&Path>) -> Result<Self, String> {
+    pub fn load(explicit: Option<&Path>, output: Output) -> Result<Self, String> {
         if let Some(path) = explicit {
-            return Self::read(path, false);
+            return Self::read(path, false, output);
         }
         match default_path() {
-            Some(path) => Self::read(&path, true),
+            Some(path) => Self::read(&path, true, output),
             None => Ok(Self::default()),
         }
     }
 
-    fn read(path: &Path, optional: bool) -> Result<Self, String> {
+    fn read(path: &Path, optional: bool, output: Output) -> Result<Self, String> {
+        output.diagnostic(
+            Level::Debug,
+            format_args!("Checking configuration {}", path.display()),
+        );
         let contents = match fs::read_to_string(path) {
             Ok(contents) => contents,
             Err(err) if optional && err.kind() == io::ErrorKind::NotFound => {
@@ -90,8 +95,13 @@ impl File {
             }
             Err(err) => return Err(format!("read configuration {}: {err}", path.display())),
         };
-        toml::from_str(&contents)
-            .map_err(|err| format!("parse configuration {}: {err}", path.display()))
+        let settings = toml::from_str(&contents)
+            .map_err(|err| format!("parse configuration {}: {err}", path.display()))?;
+        output.diagnostic(
+            Level::Verbose,
+            format_args!("Loaded configuration {}", path.display()),
+        );
+        Ok(settings)
     }
 }
 
@@ -220,18 +230,7 @@ pub(crate) fn command_args(
                 _ => ConfigMode::PrintDefault,
             };
         } else {
-            let takes_value = matches!(
-                arg.to_str(),
-                Some(
-                    "--device"
-                        | "--sample-rate"
-                        | "--channels"
-                        | "--sample-format"
-                        | "--model"
-                        | "--language"
-                        | "--threads"
-                )
-            );
+            let takes_value = crate::takes_value(&arg);
             remaining.push(arg);
             // Leave option/value pairs intact so existing parsers can report
             // a missing value when the following token is itself an option.

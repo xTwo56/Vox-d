@@ -1,6 +1,7 @@
 //! Foreground runtime. Only the capture thread advances the lifecycle.
 use crate::asr::worker::{Drain, Live, Worker};
 use crate::pipeline::CaptureError;
+use crate::{Diagnostic, Reporter};
 use std::{
     io::{self, Write},
     sync::{
@@ -79,7 +80,7 @@ pub struct Lifecycle<'a> {
     resume: Option<Reply>,
     stop: &'a AtomicBool,
     observe: &'a dyn Fn(State),
-    diagnostic: &'a dyn Fn(&str),
+    diagnostic: &'a Reporter<'a>,
     running_since: Option<Instant>,
 }
 
@@ -236,10 +237,13 @@ impl Lifecycle<'_> {
                         self.transition(State::Recovering);
                     }
                     if first || delay != previous {
-                        (self.diagnostic)(&format!(
-                            "microphone unavailable: {}. Retrying in {delay:?}",
-                            reason.lines().next().unwrap_or("input lost")
-                        ));
+                        (self.diagnostic)(
+                            Diagnostic::Warning,
+                            format_args!(
+                                "microphone unavailable: {}. Retrying in {delay:?}",
+                                reason.lines().next().unwrap_or("input lost")
+                            ),
+                        );
                     }
                     wait(self, live, delay)?;
                     previous = delay;
@@ -322,9 +326,30 @@ pub fn run(
     transcripts: impl Write + Send,
     diagnostic: impl Fn(&str) + Sync,
 ) -> Result<(), String> {
+    run_reporting(
+        mode,
+        stop,
+        drain,
+        start,
+        capture,
+        transcripts,
+        |_, message| diagnostic(&message.to_string()),
+    )
+}
+
+/// CLI entry point with typed events and deferred formatting.
+pub fn run_reporting(
+    mode: Mode,
+    stop: &AtomicBool,
+    drain: Drain,
+    start: impl FnOnce() -> Result<Worker, String>,
+    capture: impl FnOnce(&mut Live<'_>, &mut Lifecycle<'_>) -> Result<(), String>,
+    transcripts: impl Write + Send,
+    diagnostic: impl Fn(Diagnostic, std::fmt::Arguments<'_>) + Sync,
+) -> Result<(), String> {
     let observe = |state| {
         if mode == Mode::Daemon {
-            diagnostic(&format!("state={state:?}"));
+            diagnostic(Diagnostic::Progress, format_args!("state={state:?}"));
         }
     };
     let mut lifecycle = Lifecycle {
@@ -357,8 +382,20 @@ pub fn run(
             result
         };
         match mode {
-            Mode::Listen => worker.listen_with(drain, session, transcripts, &diagnostic),
-            Mode::Daemon => worker.listen_with(drain, session, io::sink(), &diagnostic),
+            Mode::Listen => worker.listen_reporting(drain, session, transcripts, &diagnostic),
+            Mode::Daemon => {
+                worker.listen_reporting(drain, session, io::sink(), &|kind, message| {
+                    // Backend error text can contain user input. Never forward it in daemon mode.
+                    if let Diagnostic::InferenceFailure(id) = kind {
+                        diagnostic(
+                            Diagnostic::Warning,
+                            format_args!("id={id} inference failed"),
+                        );
+                    } else {
+                        diagnostic(kind, message);
+                    }
+                })
+            }
         }
     })();
     lifecycle.stopping();

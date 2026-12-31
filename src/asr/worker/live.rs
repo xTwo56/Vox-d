@@ -1,6 +1,7 @@
 //! Ordered delivery across capture sessions on one worker.
 use super::{Progress, Request, Response, Worker};
 use crate::segmentation::CompletedSegment;
+use crate::{Diagnostic, Reporter};
 use std::{
     io::Write,
     sync::{
@@ -32,7 +33,7 @@ impl Default for Drain {
 pub struct Live<'a> {
     worker: &'a mut Worker,
     stopped: &'a dyn Fn() -> bool,
-    diagnostic: &'a (dyn Fn(&str) + Sync),
+    diagnostic: &'a Reporter<'a>,
     accepted: u64,
     rejected: u64,
     peak: u64,
@@ -58,17 +59,14 @@ impl Live<'_> {
     pub fn submit(&mut self, done: CompletedSegment) -> Result<(), String> {
         let id = self.accepted + self.rejected + 1;
         let CompletedSegment { segment, reason } = done;
-        let metadata = format!(
-            "id={id} reason={reason:?} start_ms={} end_ms={} start_pts={:?} frames={} speech_frames={} continuation={}",
-            segment.start().as_millis(),
-            segment.end().as_millis(),
-            segment.frames()[0].chunk.pts,
-            segment.frames().len(),
-            segment.speech_frames(),
-            segment.is_continuation()
-        );
+        let start = segment.start().as_millis();
+        let end = segment.end().as_millis();
+        let pts = segment.frames()[0].chunk.pts;
+        let frames = segment.frames().len();
+        let speech = segment.speech_frames();
+        let continuation = segment.is_continuation();
         let dequeued = self.worker.progress.dequeued.load(Relaxed);
-        let status = match self
+        let (kind, status) = match self
             .worker
             .submit(Request { id, segment }, Some(Instant::now()))
         {
@@ -77,20 +75,28 @@ impl Live<'_> {
                 self.peak = self
                     .peak
                     .max((self.accepted - dequeued).min(self.worker.capacity.into()));
-                "accepted"
+                (Diagnostic::Debug, "accepted")
             }
             Err(TrySendError::Full(_)) => {
                 self.rejected += 1;
                 self.peak = self.worker.capacity.into();
-                "rejected: ASR queue full"
+                (Diagnostic::Warning, "rejected: ASR queue full")
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.rejected += 1;
-                (self.diagnostic)(&format!("{metadata} rejected: ASR worker disconnected"));
+                (self.diagnostic)(
+                    Diagnostic::Warning,
+                    format_args!("id={id} rejected: ASR worker disconnected"),
+                );
                 return Err("ASR worker disconnected".into());
             }
         };
-        (self.diagnostic)(&format!("{metadata} {status}"));
+        (self.diagnostic)(
+            kind,
+            format_args!(
+                "id={id} reason={reason:?} start_ms={start} end_ms={end} start_pts={pts:?} frames={frames} speech_frames={speech} continuation={continuation} {status}"
+            ),
+        );
         Ok(())
     }
 
@@ -152,6 +158,18 @@ impl Worker {
         output: impl Write + Send,
         diagnostic: impl Fn(&str) + Sync,
     ) -> Result<(), String> {
+        self.listen_reporting(drain, capture, output, &|_, message| {
+            diagnostic(&message.to_string())
+        })
+    }
+
+    pub(crate) fn listen_reporting(
+        self,
+        drain: Drain,
+        capture: impl FnOnce(&mut Live<'_>) -> Result<(), String>,
+        output: impl Write + Send,
+        diagnostic: &Reporter<'_>,
+    ) -> Result<(), String> {
         let delivery = Delivery::default();
         thread::scope(|scope| {
             let mut worker = self;
@@ -163,7 +181,6 @@ impl Worker {
             }
             let results = worker.results.take().unwrap();
             let delivery = &delivery;
-            let diagnostic = &diagnostic;
             let wake = worker.wake.clone();
             let state = worker.progress.clone();
             let (finished, done) = sync_channel(1);
@@ -198,7 +215,7 @@ impl Worker {
                 worker.cancel();
                 if reason == RecvTimeoutError::Timeout {
                     let message = format!("ASR drain deadline expired after {:?}", drain.timeout);
-                    diagnostic(&message);
+                    diagnostic(Diagnostic::Warning, format_args!("{message}"));
                     errors.push(message);
                 }
             }
@@ -240,12 +257,15 @@ impl Worker {
                 ));
             }
             if drain.stats {
-                diagnostic(&format!(
-                    "ASR submitted={accepted} completed={completed} rejected={rejected} failed={} cancelled={cancelled} undelivered={undelivered} queue_high_watermark={peak} queue_wait_us={} queue_wait_max_us={} empty={empty} discarded={discarded} suppressed={suppressed}",
-                    failed + fatal,
-                    p.wait_us.load(Relaxed),
-                    p.max_wait_us.load(Relaxed)
-                ));
+                diagnostic(
+                    Diagnostic::Statistics,
+                    format_args!(
+                        "ASR submitted={accepted} completed={completed} rejected={rejected} failed={} cancelled={cancelled} undelivered={undelivered} queue_high_watermark={peak} queue_wait_us={} queue_wait_max_us={} empty={empty} discarded={discarded} suppressed={suppressed}",
+                        failed + fatal,
+                        p.wait_us.load(Relaxed),
+                        p.max_wait_us.load(Relaxed)
+                    ),
+                );
             }
             if errors.is_empty() {
                 Ok(())
@@ -259,7 +279,7 @@ impl Worker {
 fn consume(
     results: Receiver<Response>,
     mut output: impl Write,
-    diagnostic: &dyn Fn(&str),
+    diagnostic: &dyn Fn(Diagnostic, std::fmt::Arguments<'_>),
     delivery: &Delivery,
     progress: &Progress,
     wake: &SyncSender<()>,
@@ -277,12 +297,15 @@ fn consume(
         }
         match result {
             Ok(t) => {
-                diagnostic(&format!(
-                    "id={id} inference={:?} start_pts={:?} language={}",
-                    t.inference,
-                    t.start_pts,
-                    t.language.unwrap_or("none")
-                ));
+                diagnostic(
+                    Diagnostic::Debug,
+                    format_args!(
+                        "id={id} inference={:?} start_pts={:?} language={}",
+                        t.inference,
+                        t.start_pts,
+                        t.language.unwrap_or("none")
+                    ),
+                );
                 if output_error.is_none() && !progress.cancel.load(Relaxed) {
                     let written = writeln!(
                         output,
@@ -304,12 +327,15 @@ fn consume(
                 }
             }
             Err(e) => {
-                diagnostic(&format!(
-                    "id={id} inference failed start_ms={} end_ms={}: {}",
-                    e.start.as_millis(),
-                    e.end.as_millis(),
-                    e.message
-                ));
+                diagnostic(
+                    Diagnostic::InferenceFailure(id),
+                    format_args!(
+                        "id={id} inference failed start_ms={} end_ms={}: {}",
+                        e.start.as_millis(),
+                        e.end.as_millis(),
+                        e.message
+                    ),
+                );
                 delivery.reported_errors.fetch_add(1, Relaxed);
             }
         }
@@ -347,7 +373,7 @@ mod tests {
         let error = consume(
             rx,
             std::io::sink(),
-            &|line| messages.borrow_mut().push(line.to_owned()),
+            &|_, line| messages.borrow_mut().push(line.to_string()),
             &delivery,
             &state,
             &wake,

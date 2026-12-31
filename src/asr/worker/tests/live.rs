@@ -559,6 +559,48 @@ mod lifecycle {
     }
 
     #[test]
+    fn daemon_reports_only_metadata_even_for_backend_errors() {
+        let (log, messages) = channel();
+        let mut output = Vec::new();
+        runtime::run_reporting(
+            Mode::Daemon,
+            &AtomicBool::new(false),
+            stats(),
+            || {
+                Worker::spawn(Capacity::default(), || {
+                    Ok(|_: &Segment| Err("private words".into()))
+                })
+                .map_err(|err| format!("{err:?}"))
+            },
+            |live, lifecycle| {
+                lifecycle.ready();
+                live.submit(done(1))
+            },
+            &mut output,
+            |kind, msg| log.send((kind, msg.to_string())).unwrap(),
+        )
+        .unwrap();
+        let events: Vec<_> = messages.try_iter().collect();
+        assert!(output.is_empty());
+        assert!(
+            events
+                .iter()
+                .all(|(_, text)| !text.contains("private words"))
+        );
+        assert!(events.contains(&(crate::Diagnostic::Warning, "id=1 inference failed".into())));
+        assert!(
+            events
+                .iter()
+                .any(|(kind, _)| *kind == crate::Diagnostic::Debug)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(kind, _)| *kind == crate::Diagnostic::Statistics)
+        );
+    }
+
+    #[test]
     fn daemon_drains_without_exposing_transcripts_and_listen_keeps_fifo() {
         for mode in [Mode::Daemon, Mode::Listen] {
             let (log, messages) = channel();

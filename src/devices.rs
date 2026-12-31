@@ -1,4 +1,5 @@
 use crate::config::{Asr, Audio, InferenceWorker, Processing, Source, Watchdog};
+use crate::output::{Level, Output};
 use gst::prelude::*;
 use std::{
     io::{self, Write},
@@ -24,13 +25,14 @@ pub fn continuous(
     asr: Asr,
     settings: InferenceWorker,
     processing: Processing,
+    output: Output,
 ) -> Result<(), String> {
     let stop = runtime::install_stop_handler()?;
     // The guard outlives the capture session and both ASR thread joins.
     let _daemon_lock = (mode == Mode::Daemon)
         .then(crate::daemon_lock::acquire)
         .transpose()?;
-    runtime::run(
+    runtime::run_reporting(
         mode,
         &stop,
         settings.drain,
@@ -39,10 +41,10 @@ pub fn continuous(
                 .map_err(|e| format!("ASR startup failed: {e:?}"))
         },
         |live, lifecycle| {
-            writeln!(io::stderr(), "ASR ready").map_err(|e| e.to_string())?;
+            output.try_diagnostic(Level::Verbose, format_args!("ASR ready"))?;
             let audio = Audio::Capture(source, processing);
             let capture = |live: &mut Live<'_>, lifecycle: &mut Lifecycle<'_>| {
-                execute(&audio, &stop, &|| {}, Some((live, lifecycle)))
+                execute(&audio, output, &stop, &|| {}, Some((live, lifecycle)))
             };
             match mode {
                 Mode::Listen => capture(live, lifecycle).map_err(String::from),
@@ -53,15 +55,13 @@ pub fn continuous(
                 }
             }
         },
-        io::stdout(),
-        |message| {
-            let _ = writeln!(io::stderr(), "{message}");
-        },
+        output.stdout(),
+        |kind, message| output.report(kind, message),
     )
 }
 
 // Scope the watchdog to standalone audio I/O.
-pub fn run(audio: Audio, watchdog: Watchdog) -> Result<(), String> {
+pub fn run(audio: Audio, watchdog: Watchdog, output: Output) -> Result<(), String> {
     let stop = if matches!(audio, Audio::Capture(..)) {
         runtime::install_stop_handler()?
     } else {
@@ -90,6 +90,7 @@ pub fn run(audio: Audio, watchdog: Watchdog) -> Result<(), String> {
     });
     execute(
         &audio,
+        output,
         &stop,
         &|| {
             let _ = heartbeat.try_send(());
@@ -101,6 +102,7 @@ pub fn run(audio: Audio, watchdog: Watchdog) -> Result<(), String> {
 
 fn execute(
     audio: &Audio,
+    output: Output,
     stop: &AtomicBool,
     heartbeat: &dyn Fn(),
     mut live: Option<(&mut Live<'_>, &mut Lifecycle<'_>)>,
@@ -132,7 +134,7 @@ fn execute(
         return Ok(());
     }
     let (options, processing) = match audio {
-        Audio::Devices => return list(&inputs).map_err(|e| e.to_string().into()),
+        Audio::Devices => return list(&inputs, output).map_err(|e| e.to_string().into()),
         Audio::Inspect(source) => (source, None),
         Audio::Capture(source, processing) => (source, Some(processing)),
     };
@@ -156,28 +158,23 @@ fn execute(
     if cancelled() {
         return Ok(());
     }
-    let diagnostics: &mut dyn Write = if live.is_some() {
-        &mut io::stderr()
-    } else {
-        &mut io::stdout()
-    };
-    if !recovering {
-        writeln!(
-            diagnostics,
+    let selected = || {
+        format!(
             "Selected input: {} (pulse:{})\nRequested source: {requested}\nCanonical downstream: {}",
             mic.name,
             mic.id,
             pipeline::canonical()
         )
-        .map_err(|e| e.to_string())?;
-    }
-    let Some(processing) = processing else {
-        return writeln!(
-            io::stdout(),
-            "Negotiated source: unavailable until capture starts\nResolved capture configuration: {options}"
-        )
-        .map_err(|e| e.to_string().into());
     };
+    let Some(processing) = processing else {
+        let selected = selected();
+        return output.result(format_args!(
+            "{selected}\nNegotiated source: unavailable until capture starts\nResolved capture configuration: {options}\n"
+        )).map_err(Into::into);
+    };
+    if !recovering && output.enabled(Level::Verbose) {
+        output.try_diagnostic(Level::Verbose, format_args!("{}", selected()))?;
+    }
     capture(
         stream,
         &source,
@@ -185,11 +182,7 @@ fn execute(
         &mic.id,
         heartbeat,
         processing,
-        Session {
-            live,
-            diagnostics,
-            stop,
-        },
+        Session { live, output, stop },
     )
 }
 
@@ -276,8 +269,8 @@ fn select<'a>(inputs: &'a [Microphone], id: Option<&str>) -> Result<&'a Micropho
     Ok(mic)
 }
 
-fn list(inputs: &[Microphone]) -> io::Result<()> {
-    let mut out = io::stdout().lock();
+fn list(inputs: &[Microphone], output: Output) -> io::Result<()> {
+    let mut out = output.stdout().lock();
     writeln!(
         out,
         "Audio backend: GStreamer PulseAudio (PipeWire compatible)"
@@ -303,7 +296,7 @@ fn list(inputs: &[Microphone]) -> io::Result<()> {
 
 struct Session<'a, 'b, 'c> {
     live: Option<(&'a mut Live<'b>, &'a mut Lifecycle<'c>)>,
-    diagnostics: &'a mut dyn Write,
+    output: Output,
     stop: &'a AtomicBool,
 }
 
@@ -347,15 +340,17 @@ fn capture(
     let start = Instant::now();
     let mut detector = Detector::new(processing.sensitivity);
     let mut segmenter = Segmenter::new(processing.segmentation);
-    let mut vad_stats = processing.diagnostics.vad_stats.then(VadStats::default);
-    let mut segment_stats = processing
-        .diagnostics
-        .segment_stats
-        .then(SegmentStats::default);
-    let mut levels = processing
-        .diagnostics
-        .audio_levels
-        .then(AudioLevels::default);
+    let output = session.output;
+    let options = &processing.diagnostics;
+    let enabled = output.enabled(Level::Normal);
+    let mut vad_stats = (enabled && options.vad_stats).then(VadStats::default);
+    let mut segment_stats = (enabled && options.segment_stats).then(SegmentStats::default);
+    let mut levels = (enabled && options.audio_levels).then(AudioLevels::default);
+    let stats_level = if options.vad_stats || options.segment_stats || options.audio_levels {
+        Level::Normal
+    } else {
+        Level::Debug
+    };
     let mut last = start;
     let mut report = start;
     let mut shutdown = None;
@@ -428,19 +423,24 @@ fn capture(
                             .as_ref()
                             .is_some_and(|(_, state)| state.recovering())
                         {
-                            writeln!(session.diagnostics, "Recovered input: pulse:{id}")
-                                .map_err(|e| e.to_string())?;
+                            output.try_diagnostic(
+                                Level::Normal,
+                                format_args!("Recovered input: pulse:{id}"),
+                            )?;
                         }
-                        let buffer = source.property::<i64>("actual-buffer-time");
-                        let period = source.property::<i64>("actual-latency-time");
-                        writeln!(
-                            session.diagnostics,
-                            "Negotiated source: {caps}\nVerified downstream: {}\n\
-                         startup_ms={} source_buffer_us={buffer} source_period_us={period}",
-                            pipeline::canonical(),
-                            start.elapsed().as_millis()
-                        )
-                        .map_err(|e| e.to_string())?;
+                        if output.enabled(Level::Verbose) {
+                            let buffer = source.property::<i64>("actual-buffer-time");
+                            let period = source.property::<i64>("actual-latency-time");
+                            output.try_diagnostic(
+                                Level::Verbose,
+                                format_args!(
+                                    "Negotiated source: {caps}\nVerified downstream: {}\n\
+                                     startup_ms={} source_buffer_us={buffer} source_period_us={period}",
+                                    pipeline::canonical(),
+                                    start.elapsed().as_millis()
+                                ),
+                            )?;
+                        }
                         if let Some((live, lifecycle)) = &mut session.live {
                             live.check()?;
                             lifecycle.ready();
@@ -474,17 +474,19 @@ fn capture(
                 if !daemon {
                     check_route(source, id, false)?;
                 }
-                let mut line = stats(
-                    &stream,
-                    "Capture",
-                    last_pts,
-                    levels.as_mut().map(std::mem::take),
-                    vad_stats.as_mut().map(std::mem::take),
-                );
-                if let Some(stats) = &segment_stats {
-                    stats.append(&mut line, &segmenter);
+                if output.enabled(stats_level) {
+                    let mut line = stats(
+                        &stream,
+                        "Capture",
+                        last_pts,
+                        levels.as_mut().map(std::mem::take),
+                        vad_stats.as_mut().map(std::mem::take),
+                    );
+                    if let Some(stats) = &segment_stats {
+                        stats.append(&mut line, &segmenter);
+                    }
+                    output.try_diagnostic(stats_level, format_args!("{line}"))?;
                 }
-                writeln!(session.diagnostics, "{line}").map_err(|e| e.to_string())?;
                 heartbeat();
                 report = Instant::now();
             }
@@ -509,25 +511,31 @@ fn capture(
         .map(|completed| session.complete(completed, &mut segment_stats))
         .transpose();
 
-    let mut totals = stats(
-        &stream,
-        "Final",
-        last_pts,
-        levels.as_mut().map(std::mem::take),
-        vad_stats,
-    );
-    if let Some(stats) = &segment_stats {
-        stats.append(&mut totals, &segmenter);
-    }
+    let totals = output.enabled(stats_level).then(|| {
+        let mut totals = stats(
+            &stream,
+            "Final",
+            last_pts,
+            levels.as_mut().map(std::mem::take),
+            vad_stats,
+        );
+        if let Some(stats) = &segment_stats {
+            stats.append(&mut totals, &segmenter);
+        }
+        totals
+    });
     let shutdown_started = shutdown.unwrap_or_else(Instant::now);
     let stopped = stream.stop();
-    let reported = if result.is_ok() || segment_stats.is_some() {
-        writeln!(
-            session.diagnostics,
-            "{totals}\nshutdown_ms={}",
-            shutdown_started.elapsed().as_millis()
+    let reported = if let Some(totals) = totals
+        && (result.is_ok() || segment_stats.is_some())
+    {
+        output.try_diagnostic(
+            stats_level,
+            format_args!(
+                "{totals}\nshutdown_ms={}",
+                shutdown_started.elapsed().as_millis()
+            ),
         )
-        .map_err(|e| e.to_string())
     } else {
         Ok(())
     };

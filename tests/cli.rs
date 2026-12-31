@@ -227,3 +227,40 @@ fn listen_validates_capture_settings_before_model_startup() {
     );
     assert!(!stderr.contains("ASR startup"), "{stderr}");
 }
+
+#[test]
+fn global_flags_apply_to_meta_commands_and_reject_conflicts() {
+    for args in [
+        vec!["-q", "--version"],
+        vec!["--version", "--verbose", "-v", "--no-color"],
+    ] {
+        let result = cli().args(args).output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(
+            result.stdout,
+            concat!("voxd ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+        );
+        assert!(result.stderr.is_empty());
+    }
+    for args in [
+        vec!["-q", "listen", "-v"],
+        vec!["--verbose", "config", "--quiet"],
+        vec!["-vv", "--version", "--verbose"],
+        vec!["--help", "-vvv"],
+    ] {
+        let result = cli().args(args).output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--verbose"));
+        assert!(!result.stderr.contains(&27));
+    }
+    let result = cli()
+        .env("NO_COLOR", "1")
+        .args(["--quiet", "--unknown"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("unexpected argument"));
+    assert!(!result.stderr.contains(&27));
+}

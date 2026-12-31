@@ -482,7 +482,11 @@ fn daemon_validates_before_startup_and_reports_model_failure_without_capture() {
         "{stderr}"
     );
 
+    let normal = daemon(&dir, manifest_path()).output().unwrap();
+    assert!(!String::from_utf8_lossy(&normal.stderr).contains("state="));
+    failure(normal, &["checksum mismatch"]);
     let failure = daemon(&dir, manifest_path())
+        .arg("--verbose")
         .args(["--language", "en", "--device", "pulse:absent"])
         .output()
         .unwrap();
@@ -524,7 +528,13 @@ fn daemon_lock_blocks_other_processes_and_recovers_after_sigkill() {
     let fifo = dir.0.join("startup.fifo");
     // Stall model open after claiming the lock, without a model or microphone.
     nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
-    let mut holder = Holder(daemon(&dir, &fifo).stderr(Stdio::piped()).spawn().unwrap());
+    let mut holder = Holder(
+        daemon(&dir, &fifo)
+            .arg("-v")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let stderr = holder.0.stderr.take().unwrap();
     let (ready, started) = mpsc::channel();
     std::thread::spawn(move || {
@@ -625,4 +635,70 @@ fn daemon_rejects_missing_insecure_and_unsafe_runtime_paths() {
     let lock = dir.write("voxd/daemon.lock", "");
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
     failure(run(&dir.0), &["permissions 0600"]);
+}
+
+#[test]
+fn verbosity_keeps_resolved_output_plain_and_separate() {
+    let dir = TestDir::new();
+    dir.write(
+        "settings.toml",
+        "[diagnostics]\nvad_stats = true\n[worker]\nstats = true\n",
+    );
+    let run = |before: &[&str], after: &[&str]| {
+        let result = dir
+            .cli()
+            .args(before)
+            .args(["--config", "settings.toml", "config", "--resolved"])
+            .args(after)
+            .env("VOXD_AUDIO_LEVELS", "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(!result.stdout.contains(&27) && !result.stderr.contains(&27));
+        result
+    };
+    let normal = run(&[], &[]);
+    assert!(normal.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&normal.stdout).contains("audio_levels=true vad_stats=true"));
+    for (before, after, expected) in [
+        (&["-q"][..], &[][..], ""),
+        (&[][..], &["--quiet", "--no-color"], ""),
+        (&["--verbose"], &[], "Loaded configuration settings.toml\n"),
+        (&[], &["-v"], "Loaded configuration settings.toml\n"),
+        (
+            &["-v"],
+            &["--verbose"],
+            "Checking configuration settings.toml\nLoaded configuration settings.toml\n",
+        ),
+        (
+            &[],
+            &["-vv"],
+            "Checking configuration settings.toml\nLoaded configuration settings.toml\n",
+        ),
+    ] {
+        let result = run(before, after);
+        assert_eq!(result.stdout, normal.stdout);
+        assert_eq!(result.stderr, expected.as_bytes());
+    }
+}
+
+#[test]
+fn output_options_do_not_steal_values_or_mask_missing_paths() {
+    let dir = TestDir::new();
+    dir.write("-v", "[capture]\nchannels = 2\n");
+    let out = dir
+        .cli()
+        .args(["--config", "-v", "config", "--resolved", "-q"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("channels=2"));
+    failure(
+        dir.cli()
+            .args(["transcribe", "--model", "--verbose", "input.wav"])
+            .output()
+            .unwrap(),
+        &["--model requires a path"],
+    );
 }
