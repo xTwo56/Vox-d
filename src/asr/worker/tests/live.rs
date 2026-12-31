@@ -842,28 +842,211 @@ mod lifecycle {
     }
 }
 
-mod pause {
+mod sessions {
     use super::*;
+    use crate::pipeline::CaptureError;
     use crate::runtime::{self, Lifecycle, Mode};
     use std::sync::atomic::AtomicBool;
 
     fn until_pause(live: &mut Live<'_>, lifecycle: &mut Lifecycle<'_>) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !lifecycle.stop_requested() {
-            if lifecycle.pause_requested(live) {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err("test control timed out".into());
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-        Ok(())
+        lifecycle.wait_for_control(live, Duration::from_secs(5))
     }
 
     fn backend() -> Result<Worker, String> {
         Worker::spawn(Capacity::default(), || Ok(|s: &Segment| Ok(transcript(s))))
             .map_err(|err| format!("{err:?}"))
+    }
+
+    #[test]
+    fn recovery_reuses_worker_caps_backoff_and_discards_old_audio() {
+        let (_control, requests) = runtime::controls();
+        let stop = AtomicBool::new(false);
+        let (entered, running) = channel();
+        let (release, wait) = channel();
+        let (log, messages) = channel();
+        let worker = Worker::spawn_with_progress(
+            Capacity {
+                requests: 1,
+                results: 1,
+            },
+            move |progress| {
+                Ok(move |segment: &Segment| {
+                    let id = segment.onset().samples[0];
+                    if id == 1 {
+                        entered.send(()).unwrap();
+                        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                        assert!(progress.interrupt.load(SeqCst));
+                    } else {
+                        assert_eq!(id, 3, "stale queued audio reached inference");
+                        assert!(!progress.interrupt.load(SeqCst));
+                    }
+                    Ok(transcript(segment))
+                })
+            },
+        )
+        .unwrap();
+        let mut attempts = 0;
+        let mut delays = vec![];
+        runtime::run(
+            Mode::Daemon,
+            &stop,
+            stats(),
+            || Ok(worker),
+            |live, state| {
+                state.sessions_with_wait(
+                    live,
+                    requests,
+                    |live, state| {
+                        attempts += 1;
+                        if attempts == 1 {
+                            state.ready();
+                            live.submit(done(1))?;
+                            running.recv_timeout(Duration::from_secs(5)).unwrap();
+                            live.submit(done(2))?;
+                            return Err(CaptureError::Unavailable("USB removed".into()));
+                        }
+                        assert!(state.recovering());
+                        if attempts == 5 {
+                            state.ready(); // A brief reconnect must not reset the delay.
+                        }
+                        if attempts < 9 {
+                            return Err(CaptureError::Unavailable("input missing".into()));
+                        }
+                        state.ready();
+                        live.submit(done(3))?;
+                        release.send(()).unwrap();
+                        Ok(())
+                    },
+                    |state, _, delay| {
+                        assert!(state.recovering());
+                        delays.push(delay.as_secs());
+                        Ok(())
+                    },
+                )
+            },
+            io::sink(),
+            |line| log.send(line.to_owned()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30, 30]);
+        let messages = messages.try_iter().collect::<Vec<_>>().join("\n");
+        assert_eq!(messages.matches("state=Recovering").count(), 2);
+        assert_eq!(messages.matches("state=Running").count(), 3);
+        assert_eq!(messages.matches("Retrying in 30s").count(), 1);
+        assert!(messages.contains("id=3 inference="));
+        assert!(!messages.contains("id=1 inference"));
+        assert!(messages.contains("discarded=2"));
+    }
+
+    #[test]
+    fn pause_interrupts_recovery_and_manual_resume_never_retries_on_failure() {
+        let (control, requests) = runtime::controls();
+        let stop = AtomicBool::new(false);
+        let mut attempts = 0;
+        let (paused, states) = channel();
+        thread::scope(|scope| {
+            let daemon = scope.spawn(|| {
+                runtime::run(
+                    Mode::Daemon,
+                    &stop,
+                    stats(),
+                    backend,
+                    |live, state| {
+                        state.daemon_sessions(live, requests, |_, state| {
+                            attempts += 1;
+                            if attempts == 1 {
+                                state.ready();
+                            }
+                            Err(CaptureError::Unavailable("USB missing".into()))
+                        })
+                    },
+                    io::sink(),
+                    |line| paused.send(line.to_string()).unwrap(),
+                )
+            });
+            control.pause().unwrap();
+            assert!(control.resume().unwrap_err().contains("USB missing"));
+            control.pause().unwrap();
+            stop.store(true, Relaxed);
+            daemon.join().unwrap().unwrap();
+        });
+        assert_eq!(attempts, 2);
+        let states: Vec<_> = states
+            .try_iter()
+            .filter(|s| s.starts_with("state="))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                "state=Starting",
+                "state=Running",
+                "state=Recovering",
+                "state=Paused",
+                "state=Starting",
+                "state=Paused",
+                "state=Stopping",
+                "state=Stopped"
+            ]
+        );
+    }
+
+    #[test]
+    fn shutdown_during_recovery_skips_reacquisition() {
+        let (_control, requests) = runtime::controls();
+        let stop = AtomicBool::new(false);
+        let mut attempts = 0;
+        runtime::run(
+            Mode::Daemon,
+            &stop,
+            stats(),
+            backend,
+            |live, state| {
+                state.daemon_sessions(live, requests, |_, _| {
+                    attempts += 1;
+                    assert_eq!(attempts, 1);
+                    Err(CaptureError::Unavailable("backend down".into()))
+                })
+            },
+            io::sink(),
+            |line| {
+                if line == "state=Recovering" {
+                    stop.store(true, Relaxed);
+                }
+            },
+        )
+        .unwrap();
+        assert!(stop.load(Relaxed));
+    }
+
+    #[test]
+    fn configuration_error_ends_recovery() {
+        let (_control, requests) = runtime::controls();
+        let mut attempts = 0;
+        let failure = runtime::run(
+            Mode::Daemon,
+            &AtomicBool::new(false),
+            stats(),
+            backend,
+            |live, state| {
+                state.sessions_with_wait(
+                    live,
+                    requests,
+                    |_, _| {
+                        attempts += 1;
+                        match attempts {
+                            1 => Err(CaptureError::Unavailable("device missing".into())),
+                            2 => Err("unsupported caps".into()),
+                            _ => panic!("fatal configuration failure retried"),
+                        }
+                    },
+                    |_, _, _| Ok(()),
+                )
+            },
+            io::sink(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(failure, "unsupported caps");
     }
 
     #[test]
@@ -987,7 +1170,7 @@ mod pause {
                                     1
                                 );
                                 live.submit(done(2))?;
-                                until_pause(live, lifecycle)
+                                until_pause(live, lifecycle).map_err(Into::into)
                             } else {
                                 // The old inference is still blocked and the queue has one slot.
                                 live.submit(done(3))?;

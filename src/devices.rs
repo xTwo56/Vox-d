@@ -12,7 +12,7 @@ use std::{
 use voxd::{
     asr::worker::{Live, Worker},
     chunk::CHUNK_SAMPLES,
-    pipeline::{self, AudioPipeline, Delivery},
+    pipeline::{self, AudioPipeline, CaptureError, Delivery},
     runtime::{self, Lifecycle, Mode},
     segmentation::{CaptureEnd, CompletedSegment, Segmenter, Termination},
     vad::Detector,
@@ -45,7 +45,7 @@ pub fn continuous(
                 execute(&audio, &stop, &|| {}, Some((live, lifecycle)))
             };
             match mode {
-                Mode::Listen => capture(live, lifecycle),
+                Mode::Listen => capture(live, lifecycle).map_err(String::from),
                 Mode::Daemon => {
                     // Retain the sender here until a control service owns it.
                     let (_control, requests) = runtime::controls();
@@ -96,16 +96,23 @@ pub fn run(audio: Audio, watchdog: Watchdog) -> Result<(), String> {
         },
         None,
     )
+    .map_err(String::from)
 }
 
 fn execute(
     audio: &Audio,
     stop: &AtomicBool,
     heartbeat: &dyn Fn(),
-    live: Option<(&mut Live<'_>, &mut Lifecycle<'_>)>,
-) -> Result<(), String> {
+    mut live: Option<(&mut Live<'_>, &mut Lifecycle<'_>)>,
+) -> Result<(), CaptureError> {
     // Native calls can block. Check for cancellation between startup phases.
-    let cancelled = || stop.load(Ordering::Relaxed);
+    let recovering = live.as_ref().is_some_and(|(_, state)| state.recovering());
+    let mut cancelled = || {
+        stop.load(Ordering::Relaxed)
+            || live
+                .as_mut()
+                .is_some_and(|(live, state)| state.pause_requested(live))
+    };
     if cancelled() {
         return Ok(());
     }
@@ -125,7 +132,7 @@ fn execute(
         return Ok(());
     }
     let (options, processing) = match audio {
-        Audio::Devices => return list(&inputs).map_err(|e| e.to_string()),
+        Audio::Devices => return list(&inputs).map_err(|e| e.to_string().into()),
         Audio::Inspect(source) => (source, None),
         Audio::Capture(source, processing) => (source, Some(processing)),
     };
@@ -136,7 +143,7 @@ fn execute(
         .as_ref()
         .is_some_and(|caps| !caps.can_intersect(&requested))
     {
-        return Err(format!("pulse:{} does not advertise {requested}", mic.id));
+        return Err(format!("pulse:{} does not advertise {requested}", mic.id).into());
     }
     let source = pipeline::element("pulsesrc")?;
     source.set_property("device", &mic.id);
@@ -154,20 +161,22 @@ fn execute(
     } else {
         &mut io::stdout()
     };
-    writeln!(
-        diagnostics,
-        "Selected input: {} (pulse:{})\nRequested source: {requested}\nCanonical downstream: {}",
-        mic.name,
-        mic.id,
-        pipeline::canonical()
-    )
-    .map_err(|e| e.to_string())?;
+    if !recovering {
+        writeln!(
+            diagnostics,
+            "Selected input: {} (pulse:{})\nRequested source: {requested}\nCanonical downstream: {}",
+            mic.name,
+            mic.id,
+            pipeline::canonical()
+        )
+        .map_err(|e| e.to_string())?;
+    }
     let Some(processing) = processing else {
         return writeln!(
             io::stdout(),
             "Negotiated source: unavailable until capture starts\nResolved capture configuration: {options}"
         )
-        .map_err(|e| e.to_string());
+        .map_err(|e| e.to_string().into());
     };
     capture(
         stream,
@@ -193,11 +202,13 @@ struct Microphone {
 }
 
 impl Inputs {
-    fn open() -> Result<Self, String> {
+    fn open() -> Result<Self, CaptureError> {
         let provider = gst::DeviceProviderFactory::by_name("pulsedeviceprovider")
             .ok_or("missing pulsedeviceprovider. Install gstreamer1-plugins-good")?;
         provider.start().map_err(|e| {
-            format!("cannot enumerate Pulse inputs: {e}. Check pipewire-pulse and the user session")
+            CaptureError::Unavailable(format!(
+                "cannot enumerate Pulse inputs: {e}. Check pipewire-pulse and the user session"
+            ))
         })?;
         Ok(Self(provider))
     }
@@ -244,18 +255,23 @@ fn is_monitor(value: &str) -> bool {
         .any(|tag| lower.contains(tag))
 }
 
-fn select<'a>(inputs: &'a [Microphone], id: Option<&str>) -> Result<&'a Microphone, String> {
+fn select<'a>(inputs: &'a [Microphone], id: Option<&str>) -> Result<&'a Microphone, CaptureError> {
+    if let Some(id) = id
+        && is_monitor(id)
+    {
+        return Err(format!("ineligible microphone: pulse:{id}").into());
+    }
     let mut matches = inputs
         .iter()
         .filter(|m| id.map_or(m.default, |s| m.id == s));
     let key = id.unwrap_or("system default");
     let mic = matches.next().ok_or_else(|| {
-        format!(
+        CaptureError::Unavailable(format!(
             "no eligible microphone for {key}. Run `voxd devices` and select --device pulse:<name>"
-        )
+        ))
     })?;
     if matches.next().is_some() {
-        return Err(format!("ambiguous input {key}. Select a unique Pulse ID"));
+        return Err(format!("ambiguous input {key}. Select a unique Pulse ID").into());
     }
     Ok(mic)
 }
@@ -322,7 +338,11 @@ fn capture(
     heartbeat: &dyn Fn(),
     processing: &Processing,
     mut session: Session<'_, '_, '_>,
-) -> Result<(), String> {
+) -> Result<(), CaptureError> {
+    let daemon = session
+        .live
+        .as_ref()
+        .is_some_and(|(_, state)| state.daemon_capture());
     heartbeat();
     let start = Instant::now();
     let mut detector = Detector::new(processing.sensitivity);
@@ -341,7 +361,7 @@ fn capture(
     let mut shutdown = None;
     let mut last_pts = None;
     let mut pausing = false;
-    let result = (|| -> Result<CaptureEnd, String> {
+    let result = (|| -> Result<CaptureEnd, CaptureError> {
         if session.stop_requested() {
             return Ok(CaptureEnd::Shutdown);
         }
@@ -365,17 +385,25 @@ fn capture(
                 return Err("EOS drain timed out".into());
             }
             for msg in devices.iter().take(64) {
+                if let gst::MessageView::Error(_) = msg.view() {
+                    return Err(pipeline::failure(&msg));
+                }
                 if let gst::MessageView::DeviceRemoved(m) = msg.view() {
                     let removed = m.device();
                     if removed.has_classes("Audio/Source")
                         && removed.property::<String>("internal-name") == id
                     {
-                        return Err(format!("microphone disconnected: pulse:{id}"));
+                        return Err(CaptureError::Unavailable(format!(
+                            "microphone disconnected: pulse:{id}"
+                        )));
                     }
                 }
             }
             match stream.poll()? {
                 Delivery::Audio(chunk) => {
+                    if daemon || chunk.sequence == 0 {
+                        check_route(source, id, daemon)?;
+                    }
                     let classified = detector.classify(chunk)?;
                     if let Some(stats) = &mut vad_stats {
                         if classified.speech {
@@ -392,7 +420,17 @@ fn capture(
                     }
                     if chunk.sequence == 0 {
                         let caps = stream.source_caps().ok_or("no negotiated source caps")?;
-                        check_route(source, id)?;
+                        if !caps.is_fixed() {
+                            return Err(format!("unfixed negotiated source caps: {caps}").into());
+                        }
+                        if session
+                            .live
+                            .as_ref()
+                            .is_some_and(|(_, state)| state.recovering())
+                        {
+                            writeln!(session.diagnostics, "Recovered input: pulse:{id}")
+                                .map_err(|e| e.to_string())?;
+                        }
                         let buffer = source.property::<i64>("actual-buffer-time");
                         let period = source.property::<i64>("actual-latency-time");
                         writeln!(
@@ -412,6 +450,11 @@ fn capture(
                         session.complete(completed, &mut segment_stats)?;
                     }
                 }
+                Delivery::End if daemon && shutdown.is_none() => {
+                    return Err(CaptureError::Unavailable(
+                        "microphone source ended unexpectedly".into(),
+                    ));
+                }
                 Delivery::End => {
                     return Ok(if shutdown.is_some() {
                         CaptureEnd::Shutdown
@@ -420,12 +463,17 @@ fn capture(
                     });
                 }
                 Delivery::Pending if last.elapsed() > processing.audio_timeout => {
-                    return Err("no complete audio for five seconds".into());
+                    return Err(CaptureError::Unavailable(format!(
+                        "no complete audio for {:?}",
+                        processing.audio_timeout
+                    )));
                 }
                 Delivery::Pending => (),
             }
             if report.elapsed() >= processing.diagnostics.interval {
-                check_route(source, id)?;
+                if !daemon {
+                    check_route(source, id, false)?;
+                }
                 let mut line = stats(
                     &stream,
                     "Capture",
@@ -445,8 +493,16 @@ fn capture(
     if pausing {
         // Drop the segmenter, detector and pipeline with all buffered audio.
         // The runtime acknowledges only after execute also drops the provider.
-        return stream.stop();
+        return stream.stop().map_err(Into::into);
     }
+    if daemon && let Err(CaptureError::Unavailable(error)) = &result {
+        // Never turn a disconnected stream's partial speech into a request.
+        if let Err(cleanup) = stream.stop() {
+            return Err(format!("{error}, {cleanup}").into());
+        }
+        return Err(CaptureError::Unavailable(error.clone()));
+    }
+    let result = result.map_err(String::from);
     let reason = result.as_ref().copied().unwrap_or(CaptureEnd::Failure);
     let flushed = segmenter
         .end_capture(reason)
@@ -475,7 +531,7 @@ fn capture(
     } else {
         Ok(())
     };
-    capture_outcome(result, flushed.map(drop), stopped, reported)
+    capture_outcome(result, flushed.map(drop), stopped, reported).map_err(Into::into)
 }
 
 fn capture_outcome(
@@ -500,12 +556,17 @@ fn capture_outcome(
     }
 }
 
-fn check_route(source: &gst::Element, id: &str) -> Result<(), String> {
+fn check_route(source: &gst::Element, id: &str, strict: bool) -> Result<(), CaptureError> {
     let current = source.property::<Option<String>>("current-device");
+    if strict && current.as_deref().is_none_or(str::is_empty) {
+        return Err(CaptureError::Unavailable(format!(
+            "cannot verify route to pulse:{id}"
+        )));
+    }
     if current.as_deref().is_some_and(|s| !s.is_empty() && s != id) {
-        return Err(format!(
+        return Err(CaptureError::Unavailable(format!(
             "microphone rerouted from pulse:{id} to {current:?}"
-        ));
+        )));
     }
     Ok(())
 }
@@ -734,6 +795,53 @@ mod tests {
         assert!(select(&inputs, Some("missing")).is_err());
         assert!(select(&[mic("a", true), mic("a", true)], Some("a")).is_err());
         assert!(select(&[], None).is_err());
+    }
+
+    #[test]
+    fn reacquisition_pins_explicit_id_and_resolves_new_default() {
+        let initial = [mic("usb", true), mic("laptop", false)];
+        let unplugged = [mic("laptop", true)];
+        let reconnected = [mic("laptop", true), mic("usb", false)];
+        assert_eq!(select(&initial, None).unwrap().id, "usb");
+        assert!(matches!(
+            select(&unplugged, Some("usb")),
+            Err(CaptureError::Unavailable(_))
+        ));
+        assert_eq!(select(&unplugged, None).unwrap().id, "laptop");
+        assert_eq!(select(&reconnected, Some("usb")).unwrap().id, "usb");
+        assert_eq!(select(&reconnected, None).unwrap().id, "laptop");
+        assert!(matches!(
+            select(&[], Some("speaker.monitor")),
+            Err(CaptureError::Fatal(_))
+        ));
+        assert!(matches!(
+            select(&[mic("a", true), mic("b", true)], None),
+            Err(CaptureError::Fatal(_))
+        ));
+    }
+
+    #[test]
+    fn bus_classification_uses_error_domain_instead_of_message_text() {
+        gst::init().unwrap();
+        for kind in [
+            gst::ResourceError::Busy,
+            gst::ResourceError::Read,
+            gst::ResourceError::OpenRead,
+        ] {
+            let msg = gst::message::Error::new(kind, "same message");
+            assert!(matches!(
+                pipeline::failure(&msg),
+                CaptureError::Unavailable(_)
+            ));
+        }
+        for msg in [
+            gst::message::Error::new(gst::ResourceError::NotAuthorized, "same message"),
+            gst::message::Error::new(gst::ResourceError::Settings, "same message"),
+            gst::message::Error::new(gst::CoreError::Negotiation, "same message"),
+            gst::message::Error::new(gst::StreamError::Format, "same message"),
+        ] {
+            assert!(matches!(pipeline::failure(&msg), CaptureError::Fatal(_)));
+        }
     }
 
     #[test]

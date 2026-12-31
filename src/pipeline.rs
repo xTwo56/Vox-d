@@ -11,6 +11,33 @@ use std::time::Duration;
 pub const BACKLOG: u32 = 8;
 const PERIOD: ClockTime = ClockTime::from_mseconds(20);
 
+/// Only explicitly identified input failures are eligible for daemon retry.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CaptureError {
+    Unavailable(String),
+    Fatal(String),
+}
+
+impl From<String> for CaptureError {
+    fn from(message: String) -> Self {
+        Self::Fatal(message)
+    }
+}
+
+impl From<&str> for CaptureError {
+    fn from(message: &str) -> Self {
+        Self::Fatal(message.into())
+    }
+}
+
+impl From<CaptureError> for String {
+    fn from(error: CaptureError) -> Self {
+        match error {
+            CaptureError::Unavailable(message) | CaptureError::Fatal(message) => message,
+        }
+    }
+}
+
 pub fn canonical() -> gst::Caps {
     gst::Caps::builder("audio/x-raw")
         .field("format", "S16LE")
@@ -104,7 +131,7 @@ impl AudioPipeline {
         })
     }
 
-    pub fn start(&self) -> Result<(), String> {
+    pub fn start(&self) -> Result<(), CaptureError> {
         self.pipeline
             .set_state(gst::State::Playing)
             .map(|_| ())
@@ -112,7 +139,7 @@ impl AudioPipeline {
                 self.bus
                     .pop_filtered(&[gst::MessageType::Error])
                     .map(|m| failure(&m))
-                    .unwrap_or_else(|| format!("cannot start pipeline: {e}"))
+                    .unwrap_or_else(|| format!("cannot start pipeline: {e}").into())
             })
     }
 
@@ -152,7 +179,7 @@ impl AudioPipeline {
     }
 
     /// A finite pull bounds control latency even when no more samples arrive.
-    pub fn poll(&mut self) -> Result<Delivery, String> {
+    pub fn poll(&mut self) -> Result<Delivery, CaptureError> {
         for message in self.bus.iter().take(64) {
             match message.view() {
                 MessageView::Error(_) => return Err(failure(&message)),
@@ -161,7 +188,9 @@ impl AudioPipeline {
                     .pipeline
                     .recalculate_latency()
                     .map_err(|e| e.to_string())?,
-                MessageView::ClockLost(_) => return Err("audio clock lost".into()),
+                MessageView::ClockLost(_) => {
+                    return Err(CaptureError::Unavailable("audio clock lost".into()));
+                }
                 _ => (),
             }
         }
@@ -176,7 +205,7 @@ impl AudioPipeline {
             .caps()
             .is_some_and(|c| c.is_fixed() && c.is_subset(&self.expected))
         {
-            return Err(format!("unexpected downstream caps: {:?}", sample.caps()));
+            return Err(format!("unexpected downstream caps: {:?}", sample.caps()).into());
         }
         let buffer = sample.buffer().ok_or("sample has no audio buffer")?;
         if buffer.size() != CHUNK_SAMPLES * 2 || buffer.duration() != Some(PERIOD) {
@@ -184,11 +213,12 @@ impl AudioPipeline {
                 "invalid audio chunk: {} bytes, duration {:?}",
                 buffer.size(),
                 buffer.duration()
-            ));
+            )
+            .into());
         }
         let flags = buffer.flags();
         if flags.contains(gst::BufferFlags::CORRUPTED) {
-            return Err(format!("invalid audio buffer flags {flags:?}"));
+            return Err(format!("invalid audio buffer flags {flags:?}").into());
         }
         let pts = buffer.pts();
         let discontinuity = if self.chunks == 0 {
@@ -221,16 +251,29 @@ impl AudioPipeline {
     }
 }
 
-fn failure(message: &gst::MessageRef) -> String {
+pub fn failure(message: &gst::MessageRef) -> CaptureError {
+    use gst::ResourceError;
     if let MessageView::Error(err) = message.view() {
-        format!(
+        let detail = format!(
             "{}: {} ({})",
             err.src()
                 .map(|s| s.path_string().to_string())
                 .unwrap_or_default(),
             err.error(),
             err.debug().as_deref().unwrap_or("no details")
-        )
+        );
+        match err.error().kind::<ResourceError>() {
+            Some(
+                ResourceError::NotFound
+                | ResourceError::Busy
+                | ResourceError::OpenRead
+                | ResourceError::OpenReadWrite
+                | ResourceError::Read
+                | ResourceError::Failed
+                | ResourceError::Sync,
+            ) => CaptureError::Unavailable(detail),
+            _ => CaptureError::Fatal(detail),
+        }
     } else {
         "pipeline failure".into()
     }

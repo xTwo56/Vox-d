@@ -109,7 +109,7 @@ impl Live<'_> {
 
     /// Wait for a delivery already past its cutoff check only after capture
     /// has stopped. A blocked diagnostic must not hold the microphone open.
-    pub(crate) fn finish_pause(&self) -> Result<(), String> {
+    pub(crate) fn finish_discard(&self) -> Result<(), String> {
         let _delivery = self
             .worker
             .progress
