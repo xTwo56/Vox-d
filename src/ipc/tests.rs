@@ -133,7 +133,11 @@ fn backpressured_peer_does_not_block_other_clients_or_shutdown() {
     let mut stalled = dir.peer();
     stalled.set_nonblocking(true).unwrap();
     let mut blocked = false;
-    let frame = framing::encode(&ping(1)).unwrap();
+    // Fill the socket buffers with few requests so this exercises
+    // backpressure independently of the per-connection request rate.
+    let mut payload = serde_json::to_vec(&ping(1)).unwrap();
+    payload.resize(MAX_PAYLOAD, b' ');
+    let frame = raw_frame(&payload);
     let mut offset = 0;
     for _ in 0..65536 {
         match stalled.write(&frame[offset..]) {
@@ -256,6 +260,17 @@ fn validation_errors_are_structured_without_echoing_input() {
             ErrorCode::InvalidRequest,
         ),
         ("secret malformed JSON", None, ErrorCode::InvalidRequest),
+        (r#"[1,2,"stop"]"#, None, ErrorCode::InvalidRequest),
+        (
+            r#"{"version":1,"id":1,"method":"stop","extra":true}"#,
+            None,
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            r#"{"version":1,"id":2,"id":3,"method":"stop"}"#,
+            None,
+            ErrorCode::InvalidRequest,
+        ),
         (
             r#"{"version":1,"id":"secret","method":"ping"}"#,
             None,
@@ -590,4 +605,142 @@ fn exact_queue_bound_disconnects_only_the_lagging_subscriber() {
     assert!(!lagging.prepare(&server.feed, Instant::now()));
     assert!(fast.next(&server.feed).is_some());
     assert!(!fast.overflowed());
+}
+
+#[test]
+fn kernel_credentials_match_only_the_expected_effective_uid() {
+    let (peer, _other) = UnixStream::pair().unwrap();
+    let uid = geteuid().as_raw();
+    authorize(&peer, uid).unwrap();
+    assert_eq!(
+        authorize(&peer, uid ^ 1).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[test]
+fn clients_reject_insecure_directory_socket_and_hard_links() {
+    let dir = Runtime::new();
+    let _server = dir.start().unwrap();
+    let path = dir.socket();
+    for (entry, mode, restore) in [
+        (&dir.0 as &Path, 0o750, 0o700),
+        (path.parent().unwrap(), 0o755, 0o700),
+        (path.as_path(), 0o660, 0o600),
+    ] {
+        fs::set_permissions(entry, Permissions::from_mode(mode)).unwrap();
+        assert!(connect_at(&dir.0).is_err());
+        fs::set_permissions(entry, Permissions::from_mode(restore)).unwrap();
+    }
+    let alias = dir.0.join("alias");
+    fs::hard_link(&path, &alias).unwrap();
+    assert!(connect_at(&dir.0).is_err());
+    fs::remove_file(alias).unwrap();
+    exchange(&mut dir.peer(), 18);
+}
+
+#[test]
+fn trickled_headers_and_payloads_share_an_absolute_deadline() {
+    let dir = Runtime::new();
+    let server = dir.start().unwrap();
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let mut client = Client::new(stream);
+    let deadline = client.deadline.unwrap();
+    for byte in [0, 0, 0, 4, b'{', b' '] {
+        peer.write_all(&[byte]).unwrap();
+        assert!(matches!(
+            client.incoming.advance(&mut client.stream).unwrap(),
+            framing::Progress::Partial
+        ));
+        assert!(client.prepare(&server.feed, deadline - Duration::from_millis(1)));
+        assert_eq!(client.deadline, Some(deadline));
+    }
+    assert!(!client.prepare(&server.feed, deadline));
+}
+
+#[test]
+fn ordinary_replies_expire_even_after_partial_progress_and_idle_subscriptions_survive() {
+    let dir = Runtime::new();
+    let server = dir.start().unwrap();
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    let mut client = Client::new(stream);
+    let now = Instant::now();
+    client.deadline = None;
+    client
+        .respond(
+            Action::Reply(dispatch::success(1, ResultValue::Pong)),
+            &server.feed,
+            &server.counts,
+        )
+        .unwrap();
+    assert!(client.prepare(&server.feed, now));
+    client.written = 1;
+    assert!(client.prepare(&server.feed, now + WRITE_LIMIT / 2));
+    assert!(!client.prepare(&server.feed, now + WRITE_LIMIT));
+    client.reply = Arc::default();
+    client.deadline = None;
+    client.subscription = server.feed.subscribe();
+    assert!(client.prepare(&server.feed, now + Duration::from_secs(86400)));
+    assert_eq!(client.deadline, None);
+}
+
+#[test]
+fn request_budget_and_diagnostics_use_fixed_windows_and_only_counts() {
+    let dir = Runtime::new();
+    let server = dir.start().unwrap();
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    let mut client = Client::new(stream);
+    let now = client.window;
+    for _ in 0..REQUESTS_PER_SECOND {
+        assert!(client.allow_request(now));
+    }
+    assert!(!client.allow_request(now + Duration::from_millis(999)));
+    assert!(client.allow_request(now + Duration::from_secs(1)));
+
+    let mut reports = server.reports();
+    let start = reports.next;
+    let logs = Mutex::new(Vec::new());
+    let report = |_, line: std::fmt::Arguments<'_>| logs.lock().unwrap().push(line.to_string());
+    let mut peer = dir.peer();
+    for _ in 0..3 {
+        peer.write_all(&raw_frame(b"private malformed message"))
+            .unwrap();
+        let _: Response = read_message(&mut peer).unwrap();
+        reports.check(start, &report);
+    }
+    reports.check(start + Duration::from_secs(30), &report);
+    assert_eq!(
+        *logs.lock().unwrap(),
+        [
+            "IPC unauthorized=0 limited=0 invalid=1 expired=0",
+            "IPC unauthorized=0 limited=0 invalid=2 expired=0"
+        ]
+    );
+}
+
+#[test]
+fn full_listener_reclaims_slots_and_stops_with_idle_and_partial_peers() {
+    let dir = Runtime::new();
+    let mut server = dir.start().unwrap();
+    let mut peers: Vec<_> = (1..MAX_CLIENTS).map(|_| dir.subscribe()).collect();
+    let mut control = dir.peer();
+    exchange(&mut control, 1);
+    assert_eq!(dir.peer().read(&mut [0]).unwrap(), 0);
+    // Sending data on the one-way stream closes it. EOF synchronizes reuse.
+    let mut leaving = peers.pop().unwrap();
+    leaving.write_all(&[1]).unwrap();
+    match leaving.read(&mut [0]) {
+        Ok(0) => (),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),
+        result => panic!("unexpected subscription close: {result:?}"),
+    }
+    let mut partial = dir.peer();
+    exchange(&mut partial, 2);
+    partial.write_all(&[0, 1]).unwrap();
+    exchange(&mut control, 3);
+    server.shutdown().unwrap();
+    for mut subscriber in peers {
+        assert_eq!(subscriber.read(&mut [0]).unwrap(), 0);
+    }
+    assert!(!dir.socket().exists());
 }

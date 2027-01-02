@@ -1,5 +1,7 @@
 //! Linux Unix-stream transport. Each readiness event does bounded work.
+pub(crate) mod diagnostics;
 mod dispatch;
+use diagnostics::{Counts, Reports};
 pub mod framing;
 pub mod protocol;
 pub(crate) mod subscriptions;
@@ -11,13 +13,14 @@ use nix::{
     errno::Errno,
     libc,
     poll::{PollFd, PollFlags, PollTimeout, poll},
+    sys::socket::{self, AddressFamily, SockFlag, SockType, UnixAddr, sockopt::PeerCredentials},
     unistd::geteuid,
 };
 use std::{
     fs::{self, File, OpenOptions, Permissions},
     io::{self, Read, Write},
     os::{
-        fd::{AsFd, AsRawFd, FromRawFd},
+        fd::{AsFd, AsRawFd},
         unix::{
             fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
             net::{UnixListener, UnixStream},
@@ -32,6 +35,9 @@ use std::{
 };
 
 pub const MAX_CLIENTS: usize = 8;
+pub const READ_LIMIT: Duration = Duration::from_secs(5);
+const WRITE_LIMIT: Duration = Duration::from_secs(2);
+const REQUESTS_PER_SECOND: u16 = 128;
 
 // Linux has no bindat. Keep every lookup relative to the validated directory,
 // even if an ancestor is moved while the daemon is running.
@@ -57,45 +63,41 @@ fn inspect(path: &Path) -> io::Result<File> {
 // A blocking connect can hang on a full accept queue. Linux returns EAGAIN
 // for that case. Only ECONNREFUSED is evidence of a stale stream socket.
 fn dial(socket: &File) -> io::Result<UnixStream> {
-    let path = PathBuf::from(format!("/proc/self/fd/{}", socket.as_raw_fd()));
-    let bytes = path.as_os_str().as_encoded_bytes();
-    // SAFETY: sockaddr_un is a plain C struct. The zeroed tail terminates sun_path.
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    address.sun_family = libc::AF_UNIX as _;
-    if bytes.len() >= address.sun_path.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "socket path too long",
-        ));
-    }
-    for (dest, byte) in address.sun_path.iter_mut().zip(bytes) {
-        *dest = *byte as _;
-    }
-    // SAFETY: socket returns a fresh descriptor. Transfer ownership exactly once.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
-    // SAFETY: the complete initialized address lives through this call.
-    if unsafe {
-        libc::connect(
-            fd,
-            std::ptr::from_ref(&address).cast(),
-            std::mem::size_of_val(&address) as _,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    let path = format!("/proc/self/fd/{}", socket.as_raw_fd());
+    let address = UnixAddr::new(path.as_str())?;
+    let fd = socket::socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+        None,
+    )?;
+    socket::connect(fd.as_raw_fd(), &address)?;
+    let stream = UnixStream::from(fd);
     stream.set_nonblocking(false)?;
     Ok(stream)
+}
+
+// SO_PEERCRED is a kernel snapshot taken at connect/listen time. Fail
+// closed if the kernel cannot supply the remote effective UID.
+fn authorize(stream: &UnixStream, expected: u32) -> io::Result<()> {
+    let credentials = socket::getsockopt(stream, PeerCredentials)?;
+    if credentials.uid() != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "IPC peer UID mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_mode(socket: &File) -> io::Result<()> {
+    if socket.metadata()?.mode() & 0o7777 != 0o600 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected mode 0600",
+        ));
+    }
+    Ok(())
 }
 
 /// Connect to the current user's daemon. Callers own the returned byte stream.
@@ -108,13 +110,10 @@ fn connect_at(runtime: &Path) -> Result<UnixStream, String> {
     let path = socket_path(&dir);
     let connect = || {
         let socket = inspect(&path)?;
-        if socket.metadata()?.mode() & 0o7777 != 0o600 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "expected mode 0600",
-            ));
-        }
-        dial(&socket)
+        verify_mode(&socket)?;
+        let stream = dial(&socket)?;
+        authorize(&stream, geteuid().as_raw())?;
+        Ok::<_, io::Error>(stream)
     };
     connect().map_err(|e| format!("connect voxd.sock: {e}"))
 }
@@ -165,6 +164,7 @@ impl Endpoint {
             format!("/proc/self/fd/{}", endpoint.socket.as_raw_fd()),
             Permissions::from_mode(0o600),
         )?;
+        verify_mode(&endpoint.socket)?;
         listener.set_nonblocking(true)?;
         Ok((endpoint, listener))
     }
@@ -196,12 +196,20 @@ type Handler = fn(&[u8], &Context) -> Action;
 pub struct Server {
     pub(crate) feed: Arc<Feed>,
     pub(crate) state: Arc<Mutex<State>>,
+    counts: Arc<Counts>,
     endpoint: Endpoint,
     wake: UnixStream,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl Server {
+    pub(crate) fn reports(&self) -> Reports {
+        Reports {
+            counts: self.counts.clone(),
+            next: Instant::now(),
+        }
+    }
+
     pub fn start(stop: Arc<AtomicBool>) -> Result<(Self, runtime::Requests), String> {
         Self::start_at(&daemon_lock::runtime_path()?, stop, dispatch::dispatch)
     }
@@ -221,6 +229,8 @@ impl Server {
             wake.try_clone().map_err(|e| format!("IPC wakeup: {e}"))?,
         ));
         let events = feed.clone();
+        let counts = Arc::new(Counts::default());
+        let metrics = counts.clone();
         let (control, requests) = runtime::controls();
         let state = Arc::new(Mutex::new(State::Starting));
         let context = Context {
@@ -233,7 +243,7 @@ impl Server {
             .name("voxd-ipc".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(|| {
-                    serve(listener, interrupt, handler, context, events)
+                    serve(listener, interrupt, handler, context, events, metrics)
                 })
                 .unwrap_or_else(|_| Err(io::Error::other("transport thread panicked")));
                 if result.is_err() {
@@ -246,6 +256,7 @@ impl Server {
             Self {
                 state,
                 feed,
+                counts,
                 endpoint,
                 wake,
                 thread: Some(thread),
@@ -281,55 +292,77 @@ struct Client {
     reply: Arc<[u8]>,
     subscription: Option<Subscription>,
     event_session: Option<u64>,
-    write_deadline: Option<Instant>,
+    // One operation at a time. Partial reads and writes never renew this budget.
+    deadline: Option<Instant>,
+    window: Instant,
+    requests: u16,
     written: usize,
     pending: Option<Pending>,
-    stop_deadline: Option<Instant>,
+    stop_after_reply: bool,
 }
 
 impl Client {
     fn new(stream: UnixStream) -> Self {
+        let now = Instant::now();
         Self {
             stream,
             incoming: framing::Incoming::default(),
             reply: Arc::default(),
             subscription: None,
             event_session: None,
-            write_deadline: None,
+            deadline: Some(now + READ_LIMIT),
+            window: now,
+            requests: 0,
             written: 0,
             pending: None,
-            stop_deadline: None,
+            stop_after_reply: false,
         }
     }
 
-    fn prepare(&mut self, feed: &Feed, now: Instant) -> bool {
-        let Some(subscription) = &self.subscription else {
-            return true;
-        };
-        if subscription.overflowed() {
+    fn allow_request(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.window) >= Duration::from_secs(1) {
+            self.window = now;
+            self.requests = 0;
+        }
+        if self.requests == REQUESTS_PER_SECOND {
             return false;
         }
-        let session = feed.session();
-        // A partially written frame must finish to preserve framing.
-        if self.written == 0 && self.event_session.is_some_and(|id| id != session) {
-            self.reply = Arc::default();
-            self.event_session = None;
-            self.write_deadline = None;
-        }
-        if self.reply.is_empty()
-            && let Some(frame) = subscription.next(feed)
-        {
-            self.reply = frame.bytes;
-            self.written = 0;
-            self.event_session = Some(session);
+        self.requests += 1;
+        true
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|deadline| now >= deadline)
+    }
+
+    fn prepare(&mut self, feed: &Feed, now: Instant) -> bool {
+        if let Some(subscription) = &self.subscription {
+            if subscription.overflowed() {
+                return false;
+            }
+            // A partially written frame must finish to preserve framing.
+            if self.written == 0 && self.event_session.is_some_and(|id| id != feed.session()) {
+                self.reply = Arc::default();
+                self.event_session = None;
+                self.deadline = None;
+            }
+            if self.reply.is_empty()
+                && let Some(frame) = subscription.next(feed)
+            {
+                self.reply = frame.bytes;
+                self.written = 0;
+                self.event_session = Some(frame.session);
+            }
         }
         if !self.reply.is_empty() {
-            let deadline = self
-                .write_deadline
-                .get_or_insert(now + Duration::from_secs(2));
-            return now < *deadline;
+            let limit = if self.stop_after_reply {
+                Duration::from_secs(1)
+            } else {
+                WRITE_LIMIT
+            };
+            self.deadline.get_or_insert(now + limit);
         }
-        true
+        !self.expired(now)
     }
 
     fn write_reply(&mut self, context: &Context) -> io::Result<bool> {
@@ -341,15 +374,53 @@ impl Client {
         if self.written == self.reply.len() {
             self.reply = Arc::default();
             self.event_session = None;
-            self.write_deadline = None;
-            if self.stop_deadline.take().is_some() {
+            self.deadline = self
+                .subscription
+                .is_none()
+                .then(|| Instant::now() + READ_LIMIT);
+            if std::mem::take(&mut self.stop_after_reply) {
                 context.stop.store(true, Ordering::Relaxed);
             }
         }
         Ok(true)
     }
 
-    fn advance(&mut self, handler: Handler, context: &Context, feed: &Feed) -> io::Result<bool> {
+    fn respond(&mut self, action: Action, feed: &Feed, counts: &Counts) -> io::Result<()> {
+        let response = match action {
+            Action::Subscribe(id) => {
+                self.subscription = feed.subscribe();
+                if self.subscription.is_some() {
+                    dispatch::success(id, protocol::ResultValue::Subscribed)
+                } else {
+                    dispatch::error(
+                        Some(id),
+                        protocol::ErrorCode::Busy,
+                        "Subscriber limit reached",
+                    )
+                }
+            }
+            Action::Reply(response) => response,
+            Action::Wait(pending) => {
+                self.pending = Some(pending);
+                return Ok(());
+            }
+            Action::Stop(response) => {
+                self.stop_after_reply = true;
+                response
+            }
+        };
+        counts.record(&response);
+        self.reply = framing::encode(&response)?.into();
+        Ok(())
+    }
+
+    fn advance(
+        &mut self,
+        handler: Handler,
+        context: &Context,
+        feed: &Feed,
+        counts: &Counts,
+    ) -> io::Result<bool> {
         if self.reply.is_empty() {
             // Subscriptions are dedicated one-way streams. EOF or additional
             // input closes the subscription.
@@ -360,28 +431,13 @@ impl Client {
                 framing::Progress::Closed => return Ok(false),
                 framing::Progress::Partial => (),
                 framing::Progress::Complete => {
-                    let payload = self.incoming.take();
-                    match handler(&payload, context) {
-                        Action::Subscribe(id) => {
-                            self.subscription = feed.subscribe();
-                            let response = if self.subscription.is_some() {
-                                dispatch::success(id, protocol::ResultValue::Subscribed)
-                            } else {
-                                dispatch::error(
-                                    Some(id),
-                                    protocol::ErrorCode::Busy,
-                                    "Subscriber limit reached",
-                                )
-                            };
-                            self.reply = framing::encode(&response)?.into();
-                        }
-                        Action::Reply(response) => self.reply = framing::encode(&response)?.into(),
-                        Action::Wait(pending) => self.pending = Some(pending),
-                        Action::Stop(response) => {
-                            self.reply = framing::encode(&response)?.into();
-                            self.stop_deadline = Some(Instant::now() + Duration::from_secs(1));
-                        }
+                    if !self.allow_request(Instant::now()) {
+                        counts.limited.fetch_add(1, Ordering::Relaxed);
+                        return Ok(false);
                     }
+                    self.deadline = None;
+                    let action = handler(&self.incoming.take(), context);
+                    self.respond(action, feed, counts)?;
                     self.written = 0;
                 }
             }
@@ -401,37 +457,60 @@ fn serve(
     handler: Handler,
     context: Context,
     feed: Arc<Feed>,
+    counts: Arc<Counts>,
 ) -> io::Result<()> {
     let mut clients: Vec<Client> = Vec::with_capacity(MAX_CLIENTS);
+    let mut accept_after = Instant::now();
     loop {
         // Check bounded acknowledgements only while a transition is outstanding.
         let now = Instant::now();
-        clients.retain_mut(|client| client.prepare(&feed, now));
-        let mut timeout_ms = None;
+        let accepting = now >= accept_after;
+        let mut next = (!accepting).then_some(accept_after);
+        clients.retain_mut(|client| {
+            if !client.prepare(&feed, now) {
+                if client.stop_after_reply {
+                    context.stop.store(true, Ordering::Relaxed);
+                }
+                let counter = if client.expired(now) {
+                    &counts.expired
+                } else {
+                    &counts.limited
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            true
+        });
         for client in &mut clients {
             if let Some(response) = client.pending.as_ref().and_then(Pending::check) {
                 client.pending = None;
                 client.reply = framing::encode(&response)?.into();
+                client.deadline = Some(now + WRITE_LIMIT);
             }
-            if client
-                .stop_deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-            {
-                context.stop.store(true, Ordering::Relaxed);
-                client.stop_deadline = None;
-            }
-            if client.pending.is_some() || client.stop_deadline.is_some() {
-                timeout_ms = Some(25u16);
+            let deadline = if client.pending.is_some() {
+                Some(now + Duration::from_millis(25))
+            } else {
+                client.deadline
+            };
+            if let Some(deadline) = deadline {
+                next = Some(deadline.min(next.unwrap_or(deadline)));
             }
         }
-        if let Some(deadline) = clients.iter().filter_map(|c| c.write_deadline).min() {
-            let millis = deadline.saturating_duration_since(now).as_millis() as u16;
-            timeout_ms = Some(millis.max(1).min(timeout_ms.unwrap_or(u16::MAX)));
-        }
-        let timeout = timeout_ms.map_or(PollTimeout::NONE, PollTimeout::from);
+        let timeout = next.map_or(PollTimeout::NONE, |deadline| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            PollTimeout::try_from(remaining.max(Duration::from_millis(1)))
+                .unwrap_or(PollTimeout::MAX)
+        });
         let mut fds = Vec::with_capacity(MAX_CLIENTS + 2);
         fds.push(PollFd::new(interrupt.as_fd(), PollFlags::POLLIN));
-        fds.push(PollFd::new(listener.as_fd(), PollFlags::POLLIN));
+        fds.push(PollFd::new(
+            listener.as_fd(),
+            if accepting {
+                PollFlags::POLLIN
+            } else {
+                PollFlags::empty()
+            },
+        ));
         for client in &clients {
             let interest = if client.pending.is_some() {
                 PollFlags::empty()
@@ -483,21 +562,29 @@ fn serve(
         }
         // Reverse iteration keeps the indices valid when removing a peer.
         for index in (0..clients.len()).rev() {
-            if ready[index] {
+            if ready[index] && !clients[index].expired(Instant::now()) {
                 if clients[index].pending.is_some() {
                     // Only hangup/error can fire with an empty interest mask.
                     clients.swap_remove(index);
                     continue;
                 }
-                match clients[index].advance(handler, &context, &feed) {
+                match clients[index].advance(handler, &context, &feed, &counts) {
                     Ok(true) => (),
                     Err(e)
                         if matches!(
                             e.kind(),
                             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                         ) => {}
-                    _ => {
-                        if clients.swap_remove(index).stop_deadline.is_some() {
+                    result => {
+                        if result.is_err_and(|e| {
+                            matches!(
+                                e.kind(),
+                                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                            )
+                        }) {
+                            counts.invalid.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if clients.swap_remove(index).stop_after_reply {
                             context.stop.store(true, Ordering::Relaxed);
                         }
                     }
@@ -507,10 +594,15 @@ fn serve(
         if accept {
             match listener.accept() {
                 Ok((stream, _)) if clients.len() < MAX_CLIENTS => {
-                    stream.set_nonblocking(true)?;
-                    clients.push(Client::new(stream));
+                    if authorize(&stream, geteuid().as_raw()).is_err() {
+                        counts.unauthorized.fetch_add(1, Ordering::Relaxed);
+                    } else if stream.set_nonblocking(true).is_ok() {
+                        clients.push(Client::new(stream));
+                    }
                 }
-                Ok(_) => (), // Close excess connections immediately.
+                Ok(_) => {
+                    counts.limited.fetch_add(1, Ordering::Relaxed);
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -518,6 +610,17 @@ fn serve(
                             | io::ErrorKind::Interrupted
                             | io::ErrorKind::ConnectionAborted
                     ) => {}
+                // A process or kernel resource shortage must not spin on a
+                // readable listener or stop established clients and capture.
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ENOBUFS)
+                    ) =>
+                {
+                    counts.limited.fetch_add(1, Ordering::Relaxed);
+                    accept_after = Instant::now() + Duration::from_millis(250);
+                }
                 Err(e) => return Err(e),
             }
         }

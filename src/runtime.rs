@@ -97,6 +97,7 @@ pub struct Lifecycle<'a> {
     stop: &'a AtomicBool,
     observe: &'a dyn Fn(State),
     diagnostic: &'a Reporter<'a>,
+    ipc_reports: Option<crate::ipc::diagnostics::Reports>,
     running_since: Option<Instant>,
 }
 
@@ -153,6 +154,9 @@ impl Lifecycle<'_> {
 
     /// Observe a latched signal between startup operations or capture polls.
     pub fn stop_requested(&mut self) -> bool {
+        if let Some(reports) = &mut self.ipc_reports {
+            reports.check(Instant::now(), self.diagnostic);
+        }
         if self.stop.load(Ordering::Relaxed) {
             self.stopping();
         }
@@ -433,6 +437,7 @@ pub fn run_reporting(
         stop,
         observe: &observe,
         diagnostic: &diagnostic,
+        ipc_reports: transport.as_ref().map(crate::ipc::Server::reports),
         running_since: None,
     };
     observe(State::Starting);

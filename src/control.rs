@@ -1,6 +1,6 @@
 use crate::output::{Level, Output};
 use std::{
-    io::{self, BufRead, BufReader, Read},
+    io::{self, Read},
     os::unix::net::UnixStream,
     time::{Duration, Instant},
 };
@@ -98,7 +98,6 @@ fn subscribe(output: Output, stream: UnixStream) -> Result<(), String> {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-    stream.set_read_timeout(None).map_err(|e| e.to_string())?;
     let interrupt = stream.try_clone().map_err(|e| e.to_string())?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let stop = cancelled.clone();
@@ -107,21 +106,29 @@ fn subscribe(output: Output, stream: UnixStream) -> Result<(), String> {
         let _ = interrupt.shutdown(std::net::Shutdown::Both);
     })
     .map_err(|e| format!("Install subscription interrupt handler: {e}"))?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = &stream;
     let sink = crate::presentation::Listen::new(output);
     output.diagnostic(
         Level::Verbose,
         format_args!("Subscribed to live transcripts"),
     );
     while !cancelled.load(Ordering::Relaxed) {
+        // Waiting for a new event is unbounded. Once its first byte has
+        // arrived, use one absolute deadline for the rest of the frame.
+        stream.set_read_timeout(None).map_err(|e| e.to_string())?;
+        let mut first = [0];
         if reader
-            .fill_buf()
+            .read(&mut first)
             .map_err(|e| format!("Subscription disconnected: {e}"))?
-            .is_empty()
+            == 0
         {
             break;
         }
-        let event = framing::read_message::<Event>(&mut reader);
+        let remaining = ReplyReader {
+            stream: &stream,
+            deadline: Instant::now() + ipc::READ_LIMIT,
+        };
+        let event = framing::read_message::<Event>(&mut first.as_slice().chain(remaining));
         if cancelled.load(Ordering::Relaxed) {
             break;
         }

@@ -66,8 +66,10 @@ impl Pending {
 
 pub(super) fn dispatch(payload: &[u8], context: &Context) -> Action {
     let request = match serde_json::from_slice::<Request>(payload) {
-        Ok(request) => request,
-        Err(_) => {
+        // Serde also accepts positional arrays for structs. Only a JSON
+        // object is a request envelope, particularly for mutating methods.
+        Ok(request) if payload.trim_ascii_start().starts_with(b"{") => request,
+        _ => {
             return Action::Reply(error(
                 None,
                 ErrorCode::InvalidRequest,
