@@ -1,0 +1,21 @@
+[Unit]
+Description=Vox-d local speech recognition
+After=pipewire-pulse.socket pulseaudio.socket
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/voxd daemon
+WorkingDirectory=%h
+Restart=on-failure
+RestartSec=3s
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+UMask=0077
+StandardInput=null
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=default.target
