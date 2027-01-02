@@ -22,7 +22,11 @@ impl Runtime {
         Self(dir)
     }
 
-    fn socket(&self) -> PathBuf {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(crate) fn socket(&self) -> PathBuf {
         self.0.join("voxd/voxd.sock")
     }
 

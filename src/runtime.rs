@@ -311,8 +311,17 @@ impl Lifecycle<'_> {
                     }
                     Ok(())
                 }
-                other => other.map_err(String::from),
+                other => other,
             };
+            if self.pause.is_none() && self.stop_requested() {
+                // Shutdown supersedes a recoverable device loss during resume.
+                // Preserve fatal capture and teardown errors for the supervisor.
+                return match result {
+                    Err(CaptureError::Unavailable(_)) => Ok(()),
+                    other => other.map_err(String::from),
+                };
+            }
+            let result = result.map_err(String::from);
             if let Some(reply) = self.pause.take() {
                 if let Err(error) = result.and_then(|()| live.finish_discard()) {
                     let _ = reply.send(Err(format!("pause failed: {error}")));
@@ -320,8 +329,6 @@ impl Lifecycle<'_> {
                 }
                 self.transition(State::Paused);
                 let _ = reply.send(Ok(()));
-            } else if self.stop_requested() {
-                return result;
             } else if let Some(reply) = self.resume.take() {
                 live.check()?;
                 let error = result
@@ -332,7 +339,10 @@ impl Lifecycle<'_> {
                     "resume failed: {error}. Check the microphone and retry"
                 )));
             } else {
-                return result;
+                // A continuous session can finish successfully only for a
+                // pause or shutdown. Propagate failure to the supervisor.
+                result?;
+                return Err("daemon capture ended without a shutdown request".into());
             }
 
             while !self.stop_requested() {

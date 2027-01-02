@@ -52,6 +52,12 @@ pub fn run(output: Output, name: &str) -> Result<(), String> {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
                 format!("{name} timed out. Check `voxd status` before retrying.")
             }
+            io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset => {
+                format!("Daemon disconnected before confirming {name}. Check `voxd status` before retrying.")
+            }
             _ => format!("Daemon request failed: {e}"),
         })?;
     if response.version != VERSION || response.id != Some(request.id) {

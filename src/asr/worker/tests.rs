@@ -203,3 +203,4 @@ fn fatal_inference_panic_disconnects_results_and_is_reported_at_join() {
 }
 
 mod live;
+mod service;

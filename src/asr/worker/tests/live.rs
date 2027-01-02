@@ -1090,6 +1090,7 @@ mod sessions {
                         state.ready();
                         live.submit(done(3))?;
                         release.send(()).unwrap();
+                        stop.store(true, Relaxed);
                         Ok(())
                     },
                     |state, _, delay| {
@@ -1171,6 +1172,50 @@ mod sessions {
                 "state=Stopped"
             ]
         );
+    }
+
+    #[test]
+    fn shutdown_during_resume_supersedes_device_loss_but_preserves_fatal_errors() {
+        for fatal in [false, true] {
+            let (control, requests) = runtime::controls();
+            let stop = AtomicBool::new(false);
+            thread::scope(|scope| {
+                let daemon = scope.spawn(|| {
+                    let mut first = true;
+                    runtime::run(
+                        Mode::Daemon,
+                        &stop,
+                        stats(),
+                        backend,
+                        |live, state| {
+                            state.daemon_sessions(live, requests, |live, state| {
+                                if first {
+                                    first = false;
+                                    state.ready();
+                                    return until_pause(live, state).map_err(Into::into);
+                                }
+                                stop.store(true, Relaxed);
+                                if fatal {
+                                    Err(CaptureError::Fatal("teardown failed".into()))
+                                } else {
+                                    Err(CaptureError::Unavailable("device gone".into()))
+                                }
+                            })
+                        },
+                        io::sink(),
+                        |_| {},
+                    )
+                });
+                control.pause().unwrap();
+                assert_eq!(control.resume().unwrap_err(), "shutdown during resume");
+                let result = daemon.join().unwrap();
+                if fatal {
+                    assert_eq!(result.unwrap_err(), "teardown failed");
+                } else {
+                    result.unwrap();
+                }
+            });
+        }
     }
 
     #[test]
@@ -1362,6 +1407,7 @@ mod sessions {
                                     running.recv_timeout(Duration::from_secs(5)).unwrap(),
                                     3
                                 );
+                                stop.store(true, Relaxed);
                                 Ok(())
                             }
                         })

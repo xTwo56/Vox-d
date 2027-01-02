@@ -634,6 +634,34 @@ fn daemon_lock_blocks_other_processes_and_recovers_after_sigkill() {
         &["checksum mismatch"],
     );
 
+    // Wait for the CLI's subscription acknowledgement before killing its peer.
+    let mut subscriber = Holder(
+        dir.cli()
+            .env("XDG_RUNTIME_DIR", &dir.0)
+            .args(["subscribe", "-v"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stderr = subscriber.0.stderr.take().unwrap();
+    let (events, lines) = mpsc::sync_channel(4);
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if events.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    assert_eq!(
+        lines.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "Connected to voxd.sock"
+    );
+    assert_eq!(
+        lines.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "Subscribed to live transcripts"
+    );
+
     // The native model open is still blocked, so shutdown can be requested again.
     for _ in 0..2 {
         let output = control(&["stop"]);
@@ -644,6 +672,18 @@ fn daemon_lock_blocks_other_processes_and_recovers_after_sigkill() {
     holder.0.kill().unwrap();
     assert!(!holder.0.wait().unwrap().success());
     assert!(socket.exists());
+    assert!(matches!(
+        lines.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert!(subscriber.0.wait().unwrap().success());
+    assert_eq!(
+        BufReader::new(subscriber.0.stdout.take().unwrap())
+            .lines()
+            .count(),
+        0
+    );
+    failure(control(&["status"]), &["Daemon unavailable"]);
     // The first restart fails at model validation and releases normally.
     for _ in 0..2 {
         failure(
@@ -845,6 +885,24 @@ fn control_cli_checks_daemon_and_correlates_replies() {
     let path = app.join("voxd.sock");
     let listener = UnixListener::bind(&path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    // A partial acknowledgement must never be mistaken for a successful stop.
+    let interrupted = cli("stop")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    let request: Request = read_message(&mut peer).unwrap();
+    assert_eq!(request.method, Method::Stop);
+    std::io::Write::write_all(&mut peer, &[0, 0]).unwrap();
+    drop(peer);
+    let output = interrupted.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    failure(
+        output,
+        &["disconnected before confirming stop", "voxd status"],
+    );
+
     for (name, result, expected) in [
         ("pause", ResultValue::Paused, "Paused\n"),
         ("resume", ResultValue::Running, "Running\n"),
