@@ -20,6 +20,7 @@ pub(super) enum Action {
     Reply(Response),
     Wait(Pending),
     Stop(Response),
+    Subscribe(u64),
 }
 
 pub(super) struct Pending {
@@ -84,6 +85,13 @@ pub(super) fn dispatch(payload: &[u8], context: &Context) -> Action {
     }
     let state = *context.state.lock().unwrap();
     Action::Reply(match request.method {
+        Method::Subscribe
+            if context.stop.load(Ordering::Relaxed)
+                || matches!(state, State::Stopping | State::Stopped | State::Failed) =>
+        {
+            error(Some(id), ErrorCode::InvalidState, "Daemon stopping")
+        }
+        Method::Subscribe => return Action::Subscribe(id),
         Method::Ping => success(id, ResultValue::Pong),
         Method::Status => success(
             id,
@@ -128,7 +136,7 @@ pub(super) fn dispatch(payload: &[u8], context: &Context) -> Action {
     })
 }
 
-fn success(id: u64, result: ResultValue) -> Response {
+pub(super) fn success(id: u64, result: ResultValue) -> Response {
     Response {
         version: VERSION,
         id: Some(id),
@@ -136,7 +144,7 @@ fn success(id: u64, result: ResultValue) -> Response {
     }
 }
 
-fn error(id: Option<u64>, code: ErrorCode, message: &str) -> Response {
+pub(super) fn error(id: Option<u64>, code: ErrorCode, message: &str) -> Response {
     Response {
         version: VERSION,
         id,

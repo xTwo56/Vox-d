@@ -3,7 +3,7 @@ use crate::asr::worker::{Drain, Live, Worker};
 use crate::pipeline::CaptureError;
 use crate::{Diagnostic, Reporter};
 use std::{
-    io::{self, Write},
+    io::Write,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -403,8 +403,14 @@ pub fn run_reporting(
     diagnostic: impl Fn(Diagnostic, std::fmt::Arguments<'_>) + Sync,
 ) -> Result<(), String> {
     let started = Instant::now();
+    let feed = transport.as_ref().map(|server| server.feed.clone());
     let published = transport.as_ref().map(|server| server.state.clone());
     let observe = |state| {
+        if matches!(state, State::Paused | State::Recovering)
+            && let Some(feed) = &feed
+        {
+            feed.invalidate();
+        }
         if let Some(snapshot) = &published {
             *snapshot.lock().unwrap() = state;
         }
@@ -454,17 +460,22 @@ pub fn run_reporting(
         match mode {
             Mode::Listen => worker.listen_reporting(drain, session, transcripts, &diagnostic),
             Mode::Daemon => {
-                worker.listen_reporting(drain, session, io::sink(), &|kind, message| {
-                    // Backend error text can contain user input. Never forward it in daemon mode.
-                    if let Diagnostic::InferenceFailure(id) = kind {
-                        diagnostic(
-                            Diagnostic::Warning,
-                            format_args!("id={id} inference failed"),
-                        );
-                    } else {
-                        diagnostic(kind, message);
-                    }
-                })
+                worker.listen_reporting(
+                    drain,
+                    session,
+                    crate::ipc::subscriptions::Delivery(feed.clone()),
+                    &|kind, message| {
+                        // Backend error text can contain user input. Never forward it in daemon mode.
+                        if let Diagnostic::InferenceFailure(id) = kind {
+                            diagnostic(
+                                Diagnostic::Warning,
+                                format_args!("id={id} inference failed"),
+                            );
+                        } else {
+                            diagnostic(kind, message);
+                        }
+                    },
+                )
             }
         }
     })();

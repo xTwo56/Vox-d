@@ -2,6 +2,9 @@
 mod dispatch;
 pub mod framing;
 pub mod protocol;
+pub(crate) mod subscriptions;
+
+use subscriptions::{Feed, Subscription};
 
 use crate::daemon_lock::{self, Instance};
 use nix::{
@@ -12,7 +15,7 @@ use nix::{
 };
 use std::{
     fs::{self, File, OpenOptions, Permissions},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::{
         fd::{AsFd, AsRawFd, FromRawFd},
         unix::{
@@ -191,6 +194,7 @@ use std::{
 type Handler = fn(&[u8], &Context) -> Action;
 
 pub struct Server {
+    pub(crate) feed: Arc<Feed>,
     pub(crate) state: Arc<Mutex<State>>,
     endpoint: Endpoint,
     wake: UnixStream,
@@ -211,6 +215,12 @@ impl Server {
         let (endpoint, listener) = Endpoint::bind(instance)
             .map_err(|e| format!("bind {}/voxd/voxd.sock: {e}", runtime.display()))?;
         let (wake, interrupt) = UnixStream::pair().map_err(|e| format!("IPC wakeup: {e}"))?;
+        wake.set_nonblocking(true)
+            .map_err(|e| format!("IPC wakeup: {e}"))?;
+        let feed = Arc::new(Feed::new(
+            wake.try_clone().map_err(|e| format!("IPC wakeup: {e}"))?,
+        ));
+        let events = feed.clone();
         let (control, requests) = runtime::controls();
         let state = Arc::new(Mutex::new(State::Starting));
         let context = Context {
@@ -222,9 +232,10 @@ impl Server {
         let thread = thread::Builder::new()
             .name("voxd-ipc".into())
             .spawn(move || {
-                let result =
-                    std::panic::catch_unwind(|| serve(listener, interrupt, handler, context))
-                        .unwrap_or_else(|_| Err(io::Error::other("transport thread panicked")));
+                let result = std::panic::catch_unwind(|| {
+                    serve(listener, interrupt, handler, context, events)
+                })
+                .unwrap_or_else(|_| Err(io::Error::other("transport thread panicked")));
                 if result.is_err() {
                     stop.store(true, Ordering::Relaxed);
                 }
@@ -234,6 +245,7 @@ impl Server {
         Ok((
             Self {
                 state,
+                feed,
                 endpoint,
                 wake,
                 thread: Some(thread),
@@ -266,25 +278,107 @@ impl Drop for Server {
 struct Client {
     stream: UnixStream,
     incoming: framing::Incoming,
-    reply: Vec<u8>,
+    reply: Arc<[u8]>,
+    subscription: Option<Subscription>,
+    event_session: Option<u64>,
+    write_deadline: Option<Instant>,
     written: usize,
     pending: Option<Pending>,
     stop_deadline: Option<Instant>,
 }
 
 impl Client {
-    fn advance(&mut self, handler: Handler, context: &Context) -> io::Result<bool> {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            incoming: framing::Incoming::default(),
+            reply: Arc::default(),
+            subscription: None,
+            event_session: None,
+            write_deadline: None,
+            written: 0,
+            pending: None,
+            stop_deadline: None,
+        }
+    }
+
+    fn prepare(&mut self, feed: &Feed, now: Instant) -> bool {
+        let Some(subscription) = &self.subscription else {
+            return true;
+        };
+        if subscription.overflowed() {
+            return false;
+        }
+        let session = feed.session();
+        // A partially written frame must finish to preserve framing.
+        if self.written == 0 && self.event_session.is_some_and(|id| id != session) {
+            self.reply = Arc::default();
+            self.event_session = None;
+            self.write_deadline = None;
+        }
+        if self.reply.is_empty()
+            && let Some(frame) = subscription.next(feed)
+        {
+            self.reply = frame.bytes;
+            self.written = 0;
+            self.event_session = Some(session);
+        }
+        if !self.reply.is_empty() {
+            let deadline = self
+                .write_deadline
+                .get_or_insert(now + Duration::from_secs(2));
+            return now < *deadline;
+        }
+        true
+    }
+
+    fn write_reply(&mut self, context: &Context) -> io::Result<bool> {
+        let count = self.stream.write(&self.reply[self.written..])?;
+        if count == 0 {
+            return Ok(false);
+        }
+        self.written += count;
+        if self.written == self.reply.len() {
+            self.reply = Arc::default();
+            self.event_session = None;
+            self.write_deadline = None;
+            if self.stop_deadline.take().is_some() {
+                context.stop.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(true)
+    }
+
+    fn advance(&mut self, handler: Handler, context: &Context, feed: &Feed) -> io::Result<bool> {
         if self.reply.is_empty() {
+            // Subscriptions are dedicated one-way streams. EOF or additional
+            // input closes the subscription.
+            if self.subscription.is_some() {
+                return Ok(false);
+            }
             match self.incoming.advance(&mut self.stream)? {
                 framing::Progress::Closed => return Ok(false),
                 framing::Progress::Partial => (),
                 framing::Progress::Complete => {
                     let payload = self.incoming.take();
                     match handler(&payload, context) {
-                        Action::Reply(response) => self.reply = framing::encode(&response)?,
+                        Action::Subscribe(id) => {
+                            self.subscription = feed.subscribe();
+                            let response = if self.subscription.is_some() {
+                                dispatch::success(id, protocol::ResultValue::Subscribed)
+                            } else {
+                                dispatch::error(
+                                    Some(id),
+                                    protocol::ErrorCode::Busy,
+                                    "Subscriber limit reached",
+                                )
+                            };
+                            self.reply = framing::encode(&response)?.into();
+                        }
+                        Action::Reply(response) => self.reply = framing::encode(&response)?.into(),
                         Action::Wait(pending) => self.pending = Some(pending),
                         Action::Stop(response) => {
-                            self.reply = framing::encode(&response)?;
+                            self.reply = framing::encode(&response)?.into();
                             self.stop_deadline = Some(Instant::now() + Duration::from_secs(1));
                         }
                     }
@@ -292,17 +386,10 @@ impl Client {
                 }
             }
         } else {
-            let count = self.stream.write(&self.reply[self.written..])?;
-            if count == 0 {
-                return Ok(false);
+            if self.written == 0 && self.event_session.is_some_and(|id| id != feed.session()) {
+                return Ok(true);
             }
-            self.written += count;
-            if self.written == self.reply.len() {
-                self.reply.clear();
-                if self.stop_deadline.take().is_some() {
-                    context.stop.store(true, Ordering::Relaxed);
-                }
-            }
+            return self.write_reply(context);
         }
         Ok(true)
     }
@@ -310,18 +397,21 @@ impl Client {
 
 fn serve(
     listener: UnixListener,
-    interrupt: UnixStream,
+    mut interrupt: UnixStream,
     handler: Handler,
     context: Context,
+    feed: Arc<Feed>,
 ) -> io::Result<()> {
     let mut clients: Vec<Client> = Vec::with_capacity(MAX_CLIENTS);
     loop {
         // Check bounded acknowledgements only while a transition is outstanding.
-        let mut timeout = PollTimeout::NONE;
+        let now = Instant::now();
+        clients.retain_mut(|client| client.prepare(&feed, now));
+        let mut timeout_ms = None;
         for client in &mut clients {
             if let Some(response) = client.pending.as_ref().and_then(Pending::check) {
                 client.pending = None;
-                client.reply = framing::encode(&response)?;
+                client.reply = framing::encode(&response)?.into();
             }
             if client
                 .stop_deadline
@@ -331,9 +421,14 @@ fn serve(
                 client.stop_deadline = None;
             }
             if client.pending.is_some() || client.stop_deadline.is_some() {
-                timeout = PollTimeout::from(25u16);
+                timeout_ms = Some(25u16);
             }
         }
+        if let Some(deadline) = clients.iter().filter_map(|c| c.write_deadline).min() {
+            let millis = deadline.saturating_duration_since(now).as_millis() as u16;
+            timeout_ms = Some(millis.max(1).min(timeout_ms.unwrap_or(u16::MAX)));
+        }
+        let timeout = timeout_ms.map_or(PollTimeout::NONE, PollTimeout::from);
         let mut fds = Vec::with_capacity(MAX_CLIENTS + 2);
         fds.push(PollFd::new(interrupt.as_fd(), PollFlags::POLLIN));
         fds.push(PollFd::new(listener.as_fd(), PollFlags::POLLIN));
@@ -352,9 +447,7 @@ fn serve(
             Err(e) => return Err(e.into()),
             Ok(_) => (),
         }
-        if fds[0].any() == Some(true) {
-            return Ok(());
-        }
+        let notified = fds[0].any() == Some(true);
         let events = fds[1].revents().unwrap_or(PollFlags::POLLERR);
         if events.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL) {
             return Err(io::Error::other("listener unavailable"));
@@ -365,6 +458,29 @@ fn serve(
             *slot = fd.any() == Some(true);
         }
         drop(fds);
+        if notified {
+            match interrupt.read(&mut [0; 256]) {
+                Ok(0) => {
+                    // ASR has joined. Give final completions a bounded,
+                    // nonblocking flush before closing the streams.
+                    for client in &mut clients {
+                        for _ in 0..=subscriptions::CAPACITY {
+                            if client.subscription.is_none()
+                                || !client.prepare(&feed, Instant::now())
+                                || client.reply.is_empty()
+                                || !matches!(client.write_reply(&context), Ok(true))
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                Ok(_) => (),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
         // Reverse iteration keeps the indices valid when removing a peer.
         for index in (0..clients.len()).rev() {
             if ready[index] {
@@ -373,7 +489,7 @@ fn serve(
                     clients.swap_remove(index);
                     continue;
                 }
-                match clients[index].advance(handler, &context) {
+                match clients[index].advance(handler, &context, &feed) {
                     Ok(true) => (),
                     Err(e)
                         if matches!(
@@ -392,14 +508,7 @@ fn serve(
             match listener.accept() {
                 Ok((stream, _)) if clients.len() < MAX_CLIENTS => {
                     stream.set_nonblocking(true)?;
-                    clients.push(Client {
-                        stream,
-                        incoming: framing::Incoming::default(),
-                        reply: Vec::new(),
-                        written: 0,
-                        pending: None,
-                        stop_deadline: None,
-                    });
+                    clients.push(Client::new(stream));
                 }
                 Ok(_) => (), // Close excess connections immediately.
                 Err(e)

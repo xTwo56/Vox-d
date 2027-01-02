@@ -37,11 +37,15 @@ impl Listen {
         }
     }
 
-    fn write(&self, mut out: impl Write, t: &Transcript) -> io::Result<()> {
+    pub fn line(&self, start: Duration, text: &str) -> io::Result<()> {
+        self.write(io::stdout().lock(), start, text)
+    }
+
+    fn write(&self, mut out: impl Write, start: Duration, text: &str) -> io::Result<()> {
         if self.timestamps {
-            write!(out, "[{}.{:03}] ", clock(t.start), t.start.subsec_millis())?;
+            write!(out, "[{}.{:03}] ", clock(start), start.subsec_millis())?;
         }
-        writeln!(out, "{}", t.text)?;
+        writeln!(out, "{text}")?;
         out.flush()
     }
 }
@@ -51,7 +55,7 @@ impl TranscriptSink for Listen {
         // Serialize complete terminal records with stderr diagnostics. A pipe
         // can apply backpressure without ever holding the diagnostics lock.
         let _guard = (self.timestamps && io::stderr().is_terminal()).then(|| io::stderr().lock());
-        self.write(io::stdout().lock(), t)
+        self.line(t.start, &t.text)
     }
 }
 
@@ -277,8 +281,8 @@ mod tests {
             for terminal in [true, false] {
                 let sink = Listen::for_stream(output(&flags), terminal);
                 let mut bytes = Vec::new();
-                sink.write(&mut bytes, &t).unwrap();
-                sink.write(&mut bytes, &t).unwrap();
+                sink.write(&mut bytes, t.start, &t.text).unwrap();
+                sink.write(&mut bytes, t.start, &t.text).unwrap();
                 let prefix = if terminal && !flags.contains(&"-q") {
                     "[01:02:03.045] "
                 } else {

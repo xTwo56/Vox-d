@@ -915,6 +915,7 @@ mod sessions {
         let dir = Runtime::new();
         let stop = Arc::new(AtomicBool::new(false));
         let (server, requests) = dir.controlled(stop.clone());
+        let mut subscriber = dir.subscribe();
         let (ready, started) = channel();
         let mut attempts = 0;
         let call = |method, id| {
@@ -972,6 +973,7 @@ mod sessions {
                                 return Err("negotiation failed".into());
                             }
                             lifecycle.ready();
+                            live.submit(done(attempts))?;
                             ready.send(()).unwrap();
                             until_pause(live, lifecycle)?;
                             Ok(())
@@ -982,6 +984,12 @@ mod sessions {
                 )
             });
             started.recv_timeout(Duration::from_secs(3)).unwrap();
+            let Event::Transcript {
+                session_id: initial,
+                sequence_id,
+                ..
+            } = read_message(&mut subscriber).unwrap();
+            assert_eq!(sequence_id, 1);
             status(State::Running, true);
             let other = scope.spawn(|| call(Method::Status, 3));
             assert_eq!(call(Method::Pause, 4), ok(ResultValue::Paused));
@@ -1004,6 +1012,13 @@ mod sessions {
             ));
             status(State::Paused, false);
             assert_eq!(call(Method::Resume, 7), ok(ResultValue::Running));
+            let Event::Transcript {
+                session_id,
+                sequence_id,
+                ..
+            } = read_message(&mut subscriber).unwrap();
+            assert!(session_id > initial);
+            assert_eq!(sequence_id, 2);
             assert_eq!(call(Method::Resume, 8), ok(ResultValue::Running));
             status(State::Running, true);
             assert_eq!(call(Method::Pause, 9), ok(ResultValue::Paused));
@@ -1016,8 +1031,11 @@ mod sessions {
 
     #[test]
     fn recovery_reuses_worker_caps_backoff_and_discards_old_audio() {
-        let (_control, requests) = runtime::controls();
-        let stop = AtomicBool::new(false);
+        use crate::ipc::{framing::read_message, protocol::Event, tests::Runtime};
+        let dir = Runtime::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (server, requests) = dir.controlled(stop.clone());
+        let mut subscriber = dir.subscribe();
         let (entered, running) = channel();
         let (release, wait) = channel();
         let (log, messages) = channel();
@@ -1044,8 +1062,8 @@ mod sessions {
         .unwrap();
         let mut attempts = 0;
         let mut delays = vec![];
-        runtime::run(
-            Mode::Daemon,
+        runtime::run_reporting(
+            (Mode::Daemon, Some(server)),
             &stop,
             stats(),
             || Ok(worker),
@@ -1082,9 +1100,16 @@ mod sessions {
                 )
             },
             io::sink(),
-            |line| log.send(line.to_owned()).unwrap(),
+            |_, line| log.send(line.to_string()).unwrap(),
         )
         .unwrap();
+        let Event::Transcript {
+            session_id,
+            sequence_id,
+            text,
+            ..
+        } = read_message(&mut subscriber).unwrap();
+        assert_eq!((session_id, sequence_id, text.as_str()), (3, 3, "3"));
         assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30, 30]);
         let messages = messages.try_iter().collect::<Vec<_>>().join("\n");
         assert_eq!(messages.matches("state=Recovering").count(), 2);

@@ -1,22 +1,22 @@
 use crate::output::{Level, Output};
 use std::{
-    io::{self, Read},
+    io::{self, BufRead, BufReader, Read},
     os::unix::net::UnixStream,
     time::{Duration, Instant},
 };
 use voxd::ipc::{
     self, framing,
-    protocol::{Method, Outcome, Request, Response, ResultValue, VERSION},
+    protocol::{Event, Method, Outcome, Request, Response, ResultValue, VERSION},
 };
 
 // A single request per CLI connection. Bound the whole response even when
 // a peer trickles bytes just before successive socket timeouts.
-struct ReplyReader {
-    stream: UnixStream,
+struct ReplyReader<'a> {
+    stream: &'a UnixStream,
     deadline: Instant,
 }
 
-impl Read for ReplyReader {
+impl Read for ReplyReader<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -27,7 +27,7 @@ impl Read for ReplyReader {
     }
 }
 
-fn exchange(stream: UnixStream, request: &Request, timeout: Duration) -> io::Result<Response> {
+fn exchange(stream: &UnixStream, request: &Request, timeout: Duration) -> io::Result<Response> {
     let mut peer = ReplyReader {
         stream,
         deadline: Instant::now() + timeout,
@@ -48,7 +48,7 @@ pub fn run(output: Output, name: &str) -> Result<(), String> {
     })?;
     output.diagnostic(Level::Verbose, format_args!("Connected to voxd.sock"));
     let response =
-        exchange(stream, &request, Duration::from_secs(12)).map_err(|e| match e.kind() {
+        exchange(&stream, &request, Duration::from_secs(12)).map_err(|e| match e.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
                 format!("{name} timed out. Check `voxd status` before retrying.")
             }
@@ -66,6 +66,7 @@ pub fn run(output: Output, name: &str) -> Result<(), String> {
         Outcome::Ok { result } => result,
     };
     match (request.method, result) {
+        (Method::Subscribe, ResultValue::Subscribed) => subscribe(output, stream),
         (
             Method::Status,
             ResultValue::Status {
@@ -92,6 +93,68 @@ pub fn run(output: Output, name: &str) -> Result<(), String> {
     }
 }
 
+fn subscribe(output: Output, stream: UnixStream) -> Result<(), String> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    stream.set_read_timeout(None).map_err(|e| e.to_string())?;
+    let interrupt = stream.try_clone().map_err(|e| e.to_string())?;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stop = cancelled.clone();
+    ctrlc::set_handler(move || {
+        stop.store(true, Ordering::Relaxed);
+        let _ = interrupt.shutdown(std::net::Shutdown::Both);
+    })
+    .map_err(|e| format!("Install subscription interrupt handler: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let sink = crate::presentation::Listen::new(output);
+    output.diagnostic(
+        Level::Verbose,
+        format_args!("Subscribed to live transcripts"),
+    );
+    while !cancelled.load(Ordering::Relaxed) {
+        if reader
+            .fill_buf()
+            .map_err(|e| format!("Subscription disconnected: {e}"))?
+            .is_empty()
+        {
+            break;
+        }
+        let event = framing::read_message::<Event>(&mut reader);
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        let Event::Transcript {
+            version,
+            session_id,
+            sequence_id,
+            start,
+            end,
+            text,
+            ..
+        } = event.map_err(|e| format!("Invalid transcript event: {e}"))?;
+        if version != VERSION || end < start {
+            return Err("Invalid transcript event metadata".into());
+        }
+        output.diagnostic(
+            Level::Debug,
+            format_args!(
+                "session={session_id} id={sequence_id} start_ms={} end_ms={}",
+                start.as_millis(),
+                end.as_millis()
+            ),
+        );
+        if let Err(e) = sink.line(start, &text) {
+            if e.kind() == io::ErrorKind::BrokenPipe {
+                break;
+            }
+            return Err(format!("Transcript output: {e}"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,7 +163,7 @@ mod tests {
     fn expired_reply_deadline_fails_before_reading() {
         let (stream, _peer) = UnixStream::pair().unwrap();
         let mut reader = ReplyReader {
-            stream,
+            stream: &stream,
             deadline: Instant::now(),
         };
         assert_eq!(

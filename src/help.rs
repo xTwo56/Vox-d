@@ -14,6 +14,7 @@ Commands
   capture       Check microphone capture
   listen        Transcribe microphone speech
   daemon        Run as a foreground daemon
+  subscribe     Stream completed daemon transcripts
   status        Show daemon state, uptime and microphone activity
   pause         Release the daemon microphone
   resume        Resume daemon capture
@@ -38,6 +39,11 @@ VOXD_ASR_MODEL supplies the default model path.";
 
 pub fn command(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match name {
+        "subscribe" => (
+            "",
+            "Stream live daemon transcripts until Ctrl+C or disconnect.",
+            "",
+        ),
         "status" => ("", "Show daemon state, uptime and microphone activity.", ""),
         "pause" => ("", "Pause capture and release the microphone.", ""),
         "resume" => ("", "Resume capture and verify the microphone.", ""),

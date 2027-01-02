@@ -828,7 +828,7 @@ fn control_cli_checks_daemon_and_correlates_replies() {
         command.env("XDG_RUNTIME_DIR", &dir.0).arg(name);
         command
     };
-    for name in ["status", "pause", "resume", "stop"] {
+    for name in ["status", "pause", "resume", "stop", "subscribe"] {
         failure(
             cli(name).arg("-q").output().unwrap(),
             &["Daemon unavailable"],
@@ -889,6 +889,93 @@ fn control_cli_checks_daemon_and_correlates_replies() {
             assert!(output.status.success());
             assert_eq!(output.stdout, expected.as_bytes());
             assert!(output.stderr.is_empty());
+        }
+    }
+}
+
+#[test]
+fn subscription_cli_keeps_events_off_stderr_and_cancels_idle_reads() {
+    use std::{
+        io::{BufRead, BufReader, Read},
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        process::Stdio,
+        time::Duration,
+    };
+    use voxd::ipc::{
+        framing::{read_message, write_message},
+        protocol::*,
+    };
+    let dir = TestDir::new();
+    let app = dir.0.join("voxd");
+    fs::create_dir(&app).unwrap();
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = app.join("voxd.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    for flag in ["-q", "-vv"] {
+        let mut child = dir
+            .cli()
+            .env("XDG_RUNTIME_DIR", &dir.0)
+            .args(["subscribe", flag])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let request: Request = read_message(&mut peer).unwrap();
+        assert_eq!(request.method, Method::Subscribe);
+        write_message(
+            &mut peer,
+            &Response {
+                version: VERSION,
+                id: Some(request.id),
+                outcome: Outcome::Ok {
+                    result: ResultValue::Subscribed,
+                },
+            },
+        )
+        .unwrap();
+        write_message(
+            &mut peer,
+            &Event::Transcript {
+                version: VERSION,
+                session_id: 2,
+                sequence_id: 17,
+                start: Duration::from_secs(3),
+                end: Duration::from_secs(5),
+                start_pts: None,
+                inference: Duration::from_millis(10),
+                language: None,
+                text: "private speech".into(),
+            },
+        )
+        .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "private speech\n");
+        if flag == "-vv" {
+            assert!(
+                Command::new("kill")
+                    .args(["-TERM", &child.id().to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        }
+        drop(peer);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stderr.contains("private speech"));
+        if flag == "-q" {
+            assert!(stderr.is_empty());
+        } else {
+            assert!(stderr.contains("session=2 id=17"));
         }
     }
 }

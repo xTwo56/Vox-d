@@ -14,6 +14,7 @@ pub struct Request {
 #[serde(rename_all = "snake_case", from = "String")]
 pub enum Method {
     Ping,
+    Subscribe,
     Status,
     Pause,
     Resume,
@@ -25,6 +26,7 @@ impl From<String> for Method {
     fn from(method: String) -> Self {
         match method.as_str() {
             "ping" => Self::Ping,
+            "subscribe" => Self::Subscribe,
             "status" => Self::Status,
             "pause" => Self::Pause,
             "resume" => Self::Resume,
@@ -53,6 +55,7 @@ pub enum Outcome {
 #[serde(rename_all = "snake_case")]
 pub enum ResultValue {
     Pong,
+    Subscribed,
     Status {
         state: crate::runtime::State,
         uptime_secs: u64,
@@ -79,4 +82,21 @@ pub enum ErrorCode {
     Busy,
     TransitionFailed,
     Timeout,
+}
+
+/// Completed recognition on a dedicated subscription stream.
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    Transcript {
+        version: u32,
+        session_id: u64,
+        sequence_id: u64,
+        start: std::time::Duration,
+        end: std::time::Duration,
+        start_pts: Option<std::time::Duration>,
+        inference: std::time::Duration,
+        language: Option<String>,
+        text: String,
+    },
 }

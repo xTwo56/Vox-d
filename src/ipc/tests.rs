@@ -429,3 +429,165 @@ fn saturated_controls_leave_status_and_stop_available() {
         })
     ));
 }
+
+impl Runtime {
+    pub(crate) fn subscribe(&self) -> UnixStream {
+        let mut peer = self.peer();
+        write_message(
+            &mut peer,
+            &Request {
+                version: VERSION,
+                id: 19,
+                method: Method::Subscribe,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_message::<Response>(&mut peer).unwrap(),
+            dispatch::success(19, ResultValue::Subscribed)
+        );
+        peer
+    }
+}
+
+fn publish(server: &Server, id: u64, text: String) {
+    use crate::asr::{Transcript, worker::TranscriptSink};
+    subscriptions::Delivery(Some(server.feed.clone()))
+        .deliver(
+            id,
+            &Transcript {
+                text,
+                language: Some("en"),
+                start: Duration::from_millis(11),
+                end: Duration::from_millis(99),
+                start_pts: Some(Duration::from_nanos(1234)),
+                inference: Duration::from_micros(12),
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn subscriptions_order_events_without_replay_and_drain_on_shutdown() {
+    let dir = Runtime::new();
+    let mut server = dir.start().unwrap();
+    publish(&server, 1, "old".into());
+    let mut first = dir.subscribe();
+    publish(&server, 2, "first".into());
+    let mut second = dir.subscribe();
+    publish(&server, 4, "both".into());
+    server.shutdown().unwrap();
+    for (peer, expected) in [(&mut first, &[2, 4][..]), (&mut second, &[4][..])] {
+        for id in expected {
+            let protocol::Event::Transcript {
+                version,
+                session_id,
+                sequence_id,
+                start,
+                end,
+                start_pts,
+                inference,
+                language,
+                text,
+            } = read_message(peer).unwrap();
+            assert_eq!((version, session_id, sequence_id), (VERSION, 1, *id));
+            assert_eq!((start.as_millis(), end.as_millis()), (11, 99));
+            assert_eq!(start_pts.unwrap().as_nanos(), 1234);
+            assert_eq!(inference.as_micros(), 12);
+            assert_eq!(language.as_deref(), Some("en"));
+            assert_eq!(text, if *id == 2 { "first" } else { "both" });
+        }
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+}
+
+#[test]
+fn stalled_reader_overflows_independently_of_fast_reader_and_control() {
+    let dir = Runtime::new();
+    let server = dir.start().unwrap();
+    let mut slow = dir.subscribe();
+    let mut fast = dir.subscribe();
+    for id in 1..=48 {
+        publish(&server, id, "x".repeat(48000));
+        let protocol::Event::Transcript { sequence_id, .. } = read_message(&mut fast).unwrap();
+        assert_eq!(sequence_id, id);
+    }
+    exchange(&mut dir.peer(), 99);
+    let buffered = io::copy(&mut slow, &mut io::sink()).unwrap();
+    assert!(buffered < 48 * 48000);
+    drop(fast);
+    let mut replacement = dir.subscribe();
+    publish(&server, 49, "fresh".into());
+    let protocol::Event::Transcript { sequence_id, .. } = read_message(&mut replacement).unwrap();
+    assert_eq!(sequence_id, 49);
+}
+
+#[test]
+fn subscriptions_leave_a_control_slot_and_reject_oversize_events() {
+    let dir = Runtime::new();
+    let server = dir.start().unwrap();
+    let mut subscribers: Vec<_> = (1..MAX_CLIENTS).map(|_| dir.subscribe()).collect();
+    let mut control = dir.peer();
+    write_message(
+        &mut control,
+        &Request {
+            version: VERSION,
+            id: 17,
+            method: Method::Subscribe,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_message::<Response>(&mut control).unwrap().outcome,
+        Outcome::Error {
+            error: protocol::ProtocolError {
+                code: ErrorCode::Busy,
+                ..
+            }
+        }
+    ));
+    publish(&server, 18, "x".repeat(MAX_PAYLOAD));
+    for peer in &mut subscribers {
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+    exchange(&mut control, 19);
+}
+
+#[test]
+fn invalidation_purges_unsent_events_and_write_deadlines_expire() {
+    let dir = Runtime::new();
+    let server = dir.start().unwrap();
+    let (stream, _reader) = UnixStream::pair().unwrap();
+    let mut client = Client::new(stream);
+    client.subscription = server.feed.subscribe();
+    let now = Instant::now();
+    publish(&server, 1, "stale".into());
+    publish(&server, 2, "also stale".into());
+    assert!(client.prepare(&server.feed, now));
+    assert!(!client.reply.is_empty());
+    server.feed.invalidate();
+    assert!(client.prepare(&server.feed, now));
+    assert!(client.reply.is_empty());
+    publish(&server, 3, "fresh".into());
+    assert!(client.prepare(&server.feed, now));
+    assert!(!client.prepare(&server.feed, now + Duration::from_secs(2)));
+}
+
+#[test]
+fn exact_queue_bound_disconnects_only_the_lagging_subscriber() {
+    let dir = Runtime::new();
+    let server = dir.start().unwrap();
+    let (stream, _remote) = UnixStream::pair().unwrap();
+    let mut lagging = Client::new(stream);
+    lagging.subscription = server.feed.subscribe();
+    let fast = server.feed.subscribe().unwrap();
+    for id in 1..=subscriptions::CAPACITY {
+        publish(&server, id as u64, "queued".into());
+        assert!(fast.next(&server.feed).is_some());
+    }
+    assert!(!lagging.subscription.as_ref().unwrap().overflowed());
+    publish(&server, 100, "overflow".into());
+    assert!(!lagging.prepare(&server.feed, Instant::now()));
+    assert!(fast.next(&server.feed).is_some());
+    assert!(!fast.overflowed());
+}
