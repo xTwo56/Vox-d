@@ -45,14 +45,16 @@ impl Subscription {
 }
 
 pub(crate) struct Feed {
+    sleep: crate::runtime::sleep::Sleep,
     wake: UnixStream,
     session: AtomicU64,
     subscribers: Mutex<Vec<Weak<Sender>>>,
 }
 
 impl Feed {
-    pub(super) fn new(wake: UnixStream) -> Self {
+    pub(super) fn new(sleep: crate::runtime::sleep::Sleep, wake: UnixStream) -> Self {
         Self {
+            sleep,
             wake,
             session: AtomicU64::new(1),
             subscribers: Mutex::new(Vec::new()),
@@ -75,6 +77,9 @@ impl Feed {
     }
 
     pub(super) fn session(&self) -> u64 {
+        if self.sleep.pending() {
+            return 0;
+        }
         self.session.load(Ordering::Acquire)
     }
 
@@ -103,6 +108,9 @@ impl Feed {
             return;
         }
         let session = self.session();
+        if session == 0 {
+            return;
+        }
         let bytes = (transcript.text.len() <= framing::MAX_PAYLOAD)
             .then(|| {
                 framing::encode(&Event::Transcript {

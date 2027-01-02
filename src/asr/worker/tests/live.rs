@@ -1030,6 +1030,217 @@ mod sessions {
     }
 
     #[test]
+    fn sleep_discards_inference_then_retries_capture_with_the_same_worker_and_subscriber() {
+        use crate::ipc::{framing::read_message, protocol::Event, tests::Runtime};
+        let dir = Runtime::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (server, requests) = dir.controlled(stop.clone());
+        let sleep = requests.sleep.clone();
+        let mut subscriber = dir.subscribe();
+        let (entered, started) = sync_channel(1);
+        let (release, wait) = sync_channel(1);
+        let (log, events) = channel();
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        runtime::run_reporting(
+            (Mode::Daemon, Some(server)),
+            &stop,
+            stats(),
+            || {
+                Worker::spawn(Capacity::default(), move || {
+                    Ok(move |segment: &Segment| {
+                        if segment.onset().samples[0] == 1 {
+                            entered.send(()).unwrap();
+                            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                        }
+                        Ok(transcript(segment))
+                    })
+                })
+                .map_err(|e| format!("{e:?}"))
+            },
+            |live, state| {
+                state.sessions_with_wait(
+                    live,
+                    requests,
+                    |live, state| {
+                        attempts += 1;
+                        match attempts {
+                            1 => {
+                                state.ready();
+                                live.submit(done(1))?;
+                                started.recv_timeout(Duration::from_secs(5)).unwrap();
+                                live.submit(done(2))?;
+                                sleep.notify(true);
+                                sleep.notify(true);
+                                assert!(state.pause_requested(live));
+                            }
+                            2 | 3 => {
+                                return Err(CaptureError::Unavailable("backend restarting".into()));
+                            }
+                            4 => {
+                                state.ready();
+                                live.submit(done(3))?;
+                                release.send(()).unwrap();
+                                stop.store(true, Relaxed);
+                            }
+                            _ => panic!("unexpected reacquisition"),
+                        }
+                        Ok(())
+                    },
+                    |_, _, delay| {
+                        delays.push(delay.as_secs());
+                        Ok(())
+                    },
+                )
+            },
+            io::sink(),
+            |_, message| {
+                let line = message.to_string();
+                if line == "state=Suspended" {
+                    sleep.notify(false);
+                    sleep.notify(false);
+                }
+                log.send(line).unwrap();
+            },
+        )
+        .unwrap();
+        assert_eq!(delays, [1, 2]);
+        let states: Vec<_> = events
+            .try_iter()
+            .filter(|s| s.starts_with("state="))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                "state=Starting",
+                "state=Running",
+                "state=Suspended",
+                "state=Starting",
+                "state=Recovering",
+                "state=Running",
+                "state=Stopping",
+                "state=Stopped"
+            ]
+        );
+        let Event::Transcript {
+            session_id,
+            sequence_id,
+            text,
+            ..
+        } = read_message(&mut subscriber).unwrap();
+        assert_eq!(sequence_id, 3);
+        assert!(session_id > 1);
+        assert_eq!(text, "3");
+    }
+
+    #[test]
+    fn manual_pause_before_or_during_sleep_requires_explicit_resume() {
+        for pause_first in [true, false] {
+            let (control, requests) = runtime::controls();
+            let sleep = requests.sleep.clone();
+            let stop = AtomicBool::new(false);
+            let (tx, rx) = channel();
+            let mut opens = 0;
+            thread::scope(|scope| {
+                let daemon = scope.spawn(|| {
+                    runtime::run(
+                        Mode::Daemon,
+                        &stop,
+                        stats(),
+                        backend,
+                        |live, state| {
+                            state.daemon_sessions(live, requests, |live, state| {
+                                opens += 1;
+                                state.ready();
+                                until_pause(live, state)?;
+                                Ok(())
+                            })
+                        },
+                        io::sink(),
+                        |line| {
+                            if line.starts_with("state=") {
+                                tx.send(line.to_owned()).unwrap();
+                            }
+                        },
+                    )
+                });
+                let state = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(state(), "state=Starting");
+                assert_eq!(state(), "state=Running");
+                if pause_first {
+                    control.pause().unwrap();
+                    sleep.notify(true);
+                } else {
+                    sleep.notify(true);
+                    assert_eq!(state(), "state=Suspended");
+                    control.pause().unwrap();
+                }
+                assert_eq!(state(), "state=Paused");
+                assert!(control.resume().is_err());
+                sleep.notify(false);
+                control.pause().unwrap();
+                assert!(rx.try_recv().is_err());
+                control.resume().unwrap();
+                assert_eq!(state(), "state=Starting");
+                assert_eq!(state(), "state=Running");
+                stop.store(true, Relaxed);
+                daemon.join().unwrap().unwrap();
+            });
+            assert_eq!(opens, 2);
+        }
+    }
+
+    #[test]
+    fn sleep_interrupts_recovery_and_shutdown_or_queued_pause_wins_over_wake() {
+        for pause in [true, false] {
+            let (control, requests) = runtime::controls();
+            let sleep = requests.sleep.clone();
+            let stop = AtomicBool::new(false);
+            let mut attempts = 0;
+            let (reply, result) = channel();
+            runtime::run(
+                Mode::Daemon,
+                &stop,
+                stats(),
+                backend,
+                |live, state| {
+                    state.sessions_with_wait(
+                        live,
+                        requests,
+                        |_, _| {
+                            attempts += 1;
+                            assert_eq!(attempts, 1);
+                            Err(CaptureError::Unavailable("offline".into()))
+                        },
+                        |state, live, delay| {
+                            sleep.notify(true);
+                            state.wait_for_control(live, delay)
+                        },
+                    )
+                },
+                io::sink(),
+                |line| {
+                    if line == "state=Suspended" {
+                        if pause {
+                            reply.send(control.submit(true).unwrap()).unwrap();
+                        } else {
+                            stop.store(true, Relaxed);
+                        }
+                        sleep.notify(false);
+                    } else if line == "state=Paused" {
+                        stop.store(true, Relaxed);
+                    }
+                },
+            )
+            .unwrap();
+            assert!(stop.load(Relaxed));
+            if pause {
+                assert_eq!(result.try_recv().unwrap().try_recv().unwrap(), Ok(()));
+            }
+        }
+    }
+
+    #[test]
     fn recovery_reuses_worker_caps_backoff_and_discards_old_audio() {
         use crate::ipc::{framing::read_message, protocol::Event, tests::Runtime};
         let dir = Runtime::new();

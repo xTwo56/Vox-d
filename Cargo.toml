@@ -6,6 +6,7 @@ rust-version = "1.88"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ctrlc = { version = "3.4", features = ["termination"] }
+gio = "0.21"
 gst = { package = "gstreamer", version = "0.24.4", features = ["v1_28"] }
 gst-app = { package = "gstreamer-app", version = "0.24.4", features = ["v1_28"] }
 nix = { version = "0.29", features = ["fs", "user", "poll", "socket"], default-features = false }

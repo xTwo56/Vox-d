@@ -32,7 +32,8 @@ pub fn continuous(
     // The guard outlives the capture session and both ASR thread joins.
     let (transport, requests) = match mode {
         Mode::Daemon => {
-            let (server, requests) = voxd::ipc::Server::start(stop.clone())?;
+            let (server, mut requests) = voxd::ipc::Server::start(stop.clone())?;
+            requests.watch_sleep();
             (Some(server), Some(requests))
         }
         Mode::Listen => (None, None),

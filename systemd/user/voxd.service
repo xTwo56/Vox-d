@@ -1,5 +1,6 @@
 [Unit]
 Description=Vox-d local speech recognition
+PartOf=graphical-session.target
 After=pipewire-pulse.socket pulseaudio.socket
 StartLimitIntervalSec=60s
 StartLimitBurst=5
@@ -18,4 +19,4 @@ StandardOutput=null
 StandardError=journal
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target

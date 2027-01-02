@@ -225,13 +225,14 @@ impl Server {
         let (wake, interrupt) = UnixStream::pair().map_err(|e| format!("IPC wakeup: {e}"))?;
         wake.set_nonblocking(true)
             .map_err(|e| format!("IPC wakeup: {e}"))?;
+        let (control, requests) = runtime::controls();
         let feed = Arc::new(Feed::new(
+            requests.sleep.clone(),
             wake.try_clone().map_err(|e| format!("IPC wakeup: {e}"))?,
         ));
         let events = feed.clone();
         let counts = Arc::new(Counts::default());
         let metrics = counts.clone();
-        let (control, requests) = runtime::controls();
         let state = Arc::new(Mutex::new(State::Starting));
         let context = Context {
             control,

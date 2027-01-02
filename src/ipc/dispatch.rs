@@ -107,12 +107,22 @@ pub(super) fn dispatch(payload: &[u8], context: &Context) -> Action {
         Method::Pause | Method::Resume => {
             let pause = request.method == Method::Pause;
             if context.stop.load(Ordering::Relaxed)
-                || !matches!(state, State::Paused | State::Running | State::Recovering)
+                || !matches!(
+                    state,
+                    State::Paused | State::Running | State::Recovering | State::Suspended
+                )
             {
                 return Action::Reply(error(
                     Some(id),
                     ErrorCode::InvalidState,
                     "Daemon starting or stopping. Check status",
+                ));
+            }
+            if !pause && state == State::Suspended {
+                return Action::Reply(error(
+                    Some(id),
+                    ErrorCode::InvalidState,
+                    "System preparing for sleep",
                 ));
             }
             if !pause && state == State::Recovering {
