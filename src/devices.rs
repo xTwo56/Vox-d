@@ -30,9 +30,13 @@ pub fn continuous(
 ) -> Result<(), String> {
     let stop = runtime::install_stop_handler()?;
     // The guard outlives the capture session and both ASR thread joins.
-    let transport = (mode == Mode::Daemon)
-        .then(|| voxd::ipc::Server::start(stop.clone(), |_, _| 0))
-        .transpose()?;
+    let (transport, requests) = match mode {
+        Mode::Daemon => {
+            let (server, requests) = voxd::ipc::Server::start(stop.clone())?;
+            (Some(server), Some(requests))
+        }
+        Mode::Listen => (None, None),
+    };
     let mut drain = settings.drain;
     if mode == Mode::Daemon {
         drain.stats = output.enabled(Level::Verbose);
@@ -80,9 +84,7 @@ pub fn continuous(
             match mode {
                 Mode::Listen => capture(live, lifecycle).map_err(String::from),
                 Mode::Daemon => {
-                    // Retain the sender here until a control service owns it.
-                    let (_control, requests) = runtime::controls();
-                    lifecycle.daemon_sessions(live, requests, capture)
+                    lifecycle.daemon_sessions(live, requests.expect("daemon controls"), capture)
                 }
             }
         },

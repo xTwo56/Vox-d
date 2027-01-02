@@ -12,6 +12,8 @@ use output::{Level, Output};
 #[cfg(target_os = "linux")]
 mod config;
 #[cfg(target_os = "linux")]
+mod control;
+#[cfg(target_os = "linux")]
 mod devices;
 
 fn general_help(output: Output) -> Result<(), String> {
@@ -75,6 +77,16 @@ fn dispatch(output: Output, mut args: impl Iterator<Item = OsString>) -> Result<
         ));
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some(name @ ("status" | "pause" | "resume" | "stop")) = option.to_str() {
+        if let Some(arg) = args.first() {
+            return unexpected_argument(arg);
+        }
+        if config_path.is_some() {
+            return unexpected_argument(OsStr::new("--config"));
+        }
+        return control::run(output, name);
+    }
     let mut args = args.into_iter();
     #[cfg(target_os = "linux")]
     if matches!(

@@ -22,7 +22,8 @@ pub fn install_stop_handler() -> Result<Arc<AtomicBool>, String> {
     Ok(stop)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum State {
     Starting,
     Running,
@@ -58,6 +59,21 @@ pub fn controls() -> (Control, Requests) {
 }
 
 impl Control {
+    /// IPC submits without waiting on the capture thread.
+    pub(crate) fn submit(&self, pause: bool) -> Result<Receiver<Result<(), String>>, &'static str> {
+        let (reply, result) = sync_channel(1);
+        let request = if pause {
+            Request::Pause(reply)
+        } else {
+            Request::Resume(reply)
+        };
+        self.0.try_send(request).map_err(|err| match err {
+            std::sync::mpsc::TrySendError::Full(_) => "Control queue full. Retry shortly",
+            std::sync::mpsc::TrySendError::Disconnected(_) => "Daemon stopping",
+        })?;
+        Ok(result)
+    }
+
     pub fn pause(&self) -> Result<(), String> {
         self.request(Request::Pause)
     }
@@ -387,7 +403,11 @@ pub fn run_reporting(
     diagnostic: impl Fn(Diagnostic, std::fmt::Arguments<'_>) + Sync,
 ) -> Result<(), String> {
     let started = Instant::now();
+    let published = transport.as_ref().map(|server| server.state.clone());
     let observe = |state| {
+        if let Some(snapshot) = &published {
+            *snapshot.lock().unwrap() = state;
+        }
         if mode == Mode::Daemon {
             diagnostic(
                 Diagnostic::Debug,

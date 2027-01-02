@@ -1,0 +1,150 @@
+use super::protocol::*;
+use crate::runtime::{Control, State};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, TryRecvError},
+    },
+    time::{Duration, Instant},
+};
+
+pub(super) struct Context {
+    pub state: Arc<Mutex<State>>,
+    pub started: Instant,
+    pub control: Control,
+    pub stop: Arc<AtomicBool>,
+}
+
+pub(super) enum Action {
+    Reply(Response),
+    Wait(Pending),
+    Stop(Response),
+}
+
+pub(super) struct Pending {
+    id: u64,
+    pause: bool,
+    result: Receiver<Result<(), String>>,
+    pub(super) deadline: Instant,
+}
+
+impl Pending {
+    pub fn check(&self) -> Option<Response> {
+        let id = Some(self.id);
+        Some(match self.result.try_recv() {
+            Ok(Ok(())) => success(
+                self.id,
+                if self.pause {
+                    ResultValue::Paused
+                } else {
+                    ResultValue::Running
+                },
+            ),
+            Ok(Err(_)) => error(
+                id,
+                ErrorCode::TransitionFailed,
+                if self.pause {
+                    "Pause failed. Check daemon diagnostics"
+                } else {
+                    "Resume failed. Check the microphone and daemon status"
+                },
+            ),
+            Err(TryRecvError::Disconnected) => {
+                error(id, ErrorCode::InvalidState, "Daemon stopping")
+            }
+            Err(TryRecvError::Empty) if Instant::now() >= self.deadline => error(
+                id,
+                ErrorCode::Timeout,
+                "Transition timed out. Check daemon status",
+            ),
+            Err(TryRecvError::Empty) => return None,
+        })
+    }
+}
+
+pub(super) fn dispatch(payload: &[u8], context: &Context) -> Action {
+    let request = match serde_json::from_slice::<Request>(payload) {
+        Ok(request) => request,
+        Err(_) => {
+            return Action::Reply(error(
+                None,
+                ErrorCode::InvalidRequest,
+                "Invalid request envelope",
+            ));
+        }
+    };
+    let id = request.id;
+    if request.version != VERSION {
+        return Action::Reply(error(
+            Some(id),
+            ErrorCode::UnsupportedVersion,
+            "Supported protocol version is 1",
+        ));
+    }
+    let state = *context.state.lock().unwrap();
+    Action::Reply(match request.method {
+        Method::Ping => success(id, ResultValue::Pong),
+        Method::Status => success(
+            id,
+            ResultValue::Status {
+                state,
+                uptime_secs: context.started.elapsed().as_secs(),
+                microphone_active: state == State::Running,
+            },
+        ),
+        Method::Stop => return Action::Stop(success(id, ResultValue::ShutdownRequested)),
+        Method::Pause | Method::Resume => {
+            let pause = request.method == Method::Pause;
+            if context.stop.load(Ordering::Relaxed)
+                || !matches!(state, State::Paused | State::Running | State::Recovering)
+            {
+                return Action::Reply(error(
+                    Some(id),
+                    ErrorCode::InvalidState,
+                    "Daemon starting or stopping. Check status",
+                ));
+            }
+            if !pause && state == State::Recovering {
+                return Action::Reply(error(
+                    Some(id),
+                    ErrorCode::InvalidState,
+                    "Microphone recovery in progress",
+                ));
+            }
+            match context.control.submit(pause) {
+                Ok(result) => {
+                    return Action::Wait(Pending {
+                        id,
+                        pause,
+                        result,
+                        deadline: Instant::now() + Duration::from_secs(10),
+                    });
+                }
+                Err(message) => error(Some(id), ErrorCode::Busy, message),
+            }
+        }
+        Method::Unknown => error(Some(id), ErrorCode::UnknownMethod, "Unknown method"),
+    })
+}
+
+fn success(id: u64, result: ResultValue) -> Response {
+    Response {
+        version: VERSION,
+        id: Some(id),
+        outcome: Outcome::Ok { result },
+    }
+}
+
+fn error(id: Option<u64>, code: ErrorCode, message: &str) -> Response {
+    Response {
+        version: VERSION,
+        id,
+        outcome: Outcome::Error {
+            error: ProtocolError {
+                code,
+                message: message.into(),
+            },
+        },
+    }
+}

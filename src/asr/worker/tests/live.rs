@@ -906,6 +906,115 @@ mod sessions {
     }
 
     #[test]
+    fn socket_controls_drive_real_sessions_and_acknowledge_stop() {
+        use crate::ipc::{
+            framing::{read_message, write_message},
+            protocol::*,
+            tests::Runtime,
+        };
+        let dir = Runtime::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (server, requests) = dir.controlled(stop.clone());
+        let (ready, started) = channel();
+        let mut attempts = 0;
+        let call = |method, id| {
+            let mut peer = dir.peer();
+            write_message(
+                &mut peer,
+                &Request {
+                    version: VERSION,
+                    id,
+                    method,
+                },
+            )
+            .unwrap();
+            let response: Response = read_message(&mut peer).unwrap();
+            assert_eq!(response.id, Some(id));
+            response.outcome
+        };
+        let ok = |result| Outcome::Ok { result };
+        let status = |expected, active| {
+            let Outcome::Ok {
+                result:
+                    ResultValue::Status {
+                        state,
+                        microphone_active,
+                        ..
+                    },
+            } = call(Method::Status, 1)
+            else {
+                panic!("missing status")
+            };
+            assert_eq!((state, microphone_active), (expected, active));
+        };
+        use runtime::State;
+        status(State::Starting, false);
+        assert!(matches!(
+            call(Method::Pause, 2),
+            Outcome::Error {
+                error: ProtocolError {
+                    code: ErrorCode::InvalidState,
+                    ..
+                }
+            }
+        ));
+        thread::scope(|scope| {
+            let daemon = scope.spawn(|| {
+                runtime::run_reporting(
+                    (Mode::Daemon, Some(server)),
+                    &stop,
+                    stats(),
+                    backend,
+                    |live, lifecycle| {
+                        lifecycle.daemon_sessions(live, requests, |live, lifecycle| {
+                            attempts += 1;
+                            if attempts == 2 {
+                                return Err("negotiation failed".into());
+                            }
+                            lifecycle.ready();
+                            ready.send(()).unwrap();
+                            until_pause(live, lifecycle)?;
+                            Ok(())
+                        })
+                    },
+                    io::sink(),
+                    |_, _| {},
+                )
+            });
+            started.recv_timeout(Duration::from_secs(3)).unwrap();
+            status(State::Running, true);
+            let other = scope.spawn(|| call(Method::Status, 3));
+            assert_eq!(call(Method::Pause, 4), ok(ResultValue::Paused));
+            assert!(matches!(
+                other.join().unwrap(),
+                Outcome::Ok {
+                    result: ResultValue::Status { .. }
+                }
+            ));
+            status(State::Paused, false);
+            assert_eq!(call(Method::Pause, 5), ok(ResultValue::Paused));
+            assert!(matches!(
+                call(Method::Resume, 6),
+                Outcome::Error {
+                    error: ProtocolError {
+                        code: ErrorCode::TransitionFailed,
+                        ..
+                    }
+                }
+            ));
+            status(State::Paused, false);
+            assert_eq!(call(Method::Resume, 7), ok(ResultValue::Running));
+            assert_eq!(call(Method::Resume, 8), ok(ResultValue::Running));
+            status(State::Running, true);
+            assert_eq!(call(Method::Pause, 9), ok(ResultValue::Paused));
+            assert_eq!(call(Method::Stop, 10), ok(ResultValue::ShutdownRequested));
+            daemon.join().unwrap().unwrap();
+        });
+        assert!(stop.load(Relaxed));
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
     fn recovery_reuses_worker_caps_backoff_and_discards_old_audio() {
         let (_control, requests) = runtime::controls();
         let stop = AtomicBool::new(false);

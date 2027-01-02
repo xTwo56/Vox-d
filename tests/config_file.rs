@@ -562,8 +562,49 @@ fn daemon_lock_blocks_other_processes_and_recovers_after_sigkill() {
         "state=Starting\n"
     );
 
+    let control = |args: &[&str]| {
+        dir.cli()
+            .env("XDG_RUNTIME_DIR", &dir.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let status = control(&["status", "-vv"]);
+    assert!(status.status.success());
+    let stdout = String::from_utf8(status.stdout).unwrap();
+    assert!(stdout.contains("Starting") && stdout.contains("inactive"));
+    assert!(String::from_utf8_lossy(&status.stderr).contains("method=status"));
+    failure(control(&["pause"]), &["starting or stopping"]);
     let socket = dir.0.join("voxd/voxd.sock");
-    std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    {
+        use voxd::ipc::{
+            framing::{read_message, write_message},
+            protocol::{Method, Outcome, Request, Response, ResultValue, VERSION},
+        };
+        let mut peer = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write_message(
+            &mut peer,
+            &Request {
+                version: VERSION,
+                id: 11,
+                method: Method::Ping,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_message::<Response>(&mut peer).unwrap(),
+            Response {
+                version: VERSION,
+                id: Some(11),
+                outcome: Outcome::Ok {
+                    result: ResultValue::Pong
+                },
+            }
+        );
+    }
     let path = dir.0.join("voxd/daemon.lock");
     let before = fs::metadata(&path).unwrap();
     assert_eq!(before.mode() & 0o777, 0o600);
@@ -593,6 +634,13 @@ fn daemon_lock_blocks_other_processes_and_recovers_after_sigkill() {
         &["checksum mismatch"],
     );
 
+    // The native model open is still blocked, so shutdown can be requested again.
+    for _ in 0..2 {
+        let output = control(&["stop"]);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"Shutdown requested\n");
+        assert!(output.stderr.is_empty());
+    }
     holder.0.kill().unwrap();
     assert!(!holder.0.wait().unwrap().success());
     assert!(socket.exists());
@@ -764,5 +812,83 @@ fn default_toml_is_identical_and_config_errors_add_verbose_context() {
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(stderr.contains("unknown field") && stderr.contains("Hint:"));
         assert_eq!(stderr.contains("Cause:"), flag != "-q");
+    }
+}
+
+#[test]
+fn control_cli_checks_daemon_and_correlates_replies() {
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    use voxd::ipc::{
+        framing::{read_message, write_message},
+        protocol::*,
+    };
+    let dir = TestDir::new();
+    let cli = |name: &str| {
+        let mut command = dir.cli();
+        command.env("XDG_RUNTIME_DIR", &dir.0).arg(name);
+        command
+    };
+    for name in ["status", "pause", "resume", "stop"] {
+        failure(
+            cli(name).arg("-q").output().unwrap(),
+            &["Daemon unavailable"],
+        );
+        failure(
+            cli(name).arg("extra").output().unwrap(),
+            &["unexpected argument"],
+        );
+        assert!(cli(name).arg("--help").output().unwrap().status.success());
+    }
+    let app = dir.0.join("voxd");
+    fs::create_dir(&app).unwrap();
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = app.join("voxd.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    for (name, result, expected) in [
+        ("pause", ResultValue::Paused, "Paused\n"),
+        ("resume", ResultValue::Running, "Running\n"),
+        (
+            "stop",
+            ResultValue::ShutdownRequested,
+            "Shutdown requested\n",
+        ),
+        (
+            "status",
+            ResultValue::Status {
+                state: voxd::runtime::State::Recovering,
+                uptime_secs: 42,
+                microphone_active: false,
+            },
+            "State       Recovering\nUptime      42 s\nMicrophone  inactive\n",
+        ),
+        ("stop", ResultValue::ShutdownRequested, ""),
+    ] {
+        let child = cli(name)
+            .arg("-q")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let request: Request = read_message(&mut peer).unwrap();
+        assert_eq!(request.method, Method::from(name.to_owned()));
+        write_message(
+            &mut peer,
+            &Response {
+                version: VERSION,
+                id: Some(request.id + u64::from(expected.is_empty())),
+                outcome: Outcome::Ok { result },
+            },
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        if expected.is_empty() {
+            failure(output, &["request ID"]);
+        } else {
+            assert!(output.status.success());
+            assert_eq!(output.stdout, expected.as_bytes());
+            assert!(output.stderr.is_empty());
+        }
     }
 }

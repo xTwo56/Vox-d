@@ -1,4 +1,8 @@
 //! Linux Unix-stream transport. Each readiness event does bounded work.
+mod dispatch;
+pub mod framing;
+pub mod protocol;
+
 use crate::daemon_lock::{self, Instance};
 use nix::{
     errno::Errno,
@@ -8,7 +12,7 @@ use nix::{
 };
 use std::{
     fs::{self, File, OpenOptions, Permissions},
-    io::{self, Read, Write},
+    io::{self, Write},
     os::{
         fd::{AsFd, AsRawFd, FromRawFd},
         unix::{
@@ -25,7 +29,6 @@ use std::{
 };
 
 pub const MAX_CLIENTS: usize = 8;
-const BUFFER: usize = 4096;
 
 // Linux has no bindat. Keep every lookup relative to the validated directory,
 // even if an ancestor is moved while the daemon is running.
@@ -178,42 +181,65 @@ impl Drop for Endpoint {
     }
 }
 
-/// A handler receives an arbitrary stream fragment and a fixed reply buffer.
-/// It must return promptly with the number of bytes to enqueue (zero for none).
-pub type Handler = fn(&[u8], &mut [u8]) -> usize;
+use crate::runtime::{self, State};
+use dispatch::{Action, Context, Pending};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+type Handler = fn(&[u8], &Context) -> Action;
 
 pub struct Server {
+    pub(crate) state: Arc<Mutex<State>>,
     endpoint: Endpoint,
     wake: UnixStream,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl Server {
-    pub fn start(stop: Arc<AtomicBool>, handler: Handler) -> Result<Self, String> {
-        Self::start_at(&daemon_lock::runtime_path()?, stop, handler)
+    pub fn start(stop: Arc<AtomicBool>) -> Result<(Self, runtime::Requests), String> {
+        Self::start_at(&daemon_lock::runtime_path()?, stop, dispatch::dispatch)
     }
 
-    fn start_at(runtime: &Path, stop: Arc<AtomicBool>, handler: Handler) -> Result<Self, String> {
+    fn start_at(
+        runtime: &Path,
+        stop: Arc<AtomicBool>,
+        handler: Handler,
+    ) -> Result<(Self, runtime::Requests), String> {
         let instance = daemon_lock::acquire_at(runtime)?;
         let (endpoint, listener) = Endpoint::bind(instance)
             .map_err(|e| format!("bind {}/voxd/voxd.sock: {e}", runtime.display()))?;
         let (wake, interrupt) = UnixStream::pair().map_err(|e| format!("IPC wakeup: {e}"))?;
+        let (control, requests) = runtime::controls();
+        let state = Arc::new(Mutex::new(State::Starting));
+        let context = Context {
+            control,
+            state: state.clone(),
+            started: Instant::now(),
+            stop: stop.clone(),
+        };
         let thread = thread::Builder::new()
             .name("voxd-ipc".into())
             .spawn(move || {
-                let result = std::panic::catch_unwind(|| serve(listener, interrupt, handler))
-                    .unwrap_or_else(|_| Err(io::Error::other("transport thread panicked")));
+                let result =
+                    std::panic::catch_unwind(|| serve(listener, interrupt, handler, context))
+                        .unwrap_or_else(|_| Err(io::Error::other("transport thread panicked")));
                 if result.is_err() {
                     stop.store(true, Ordering::Relaxed);
                 }
                 result
             })
             .map_err(|e| format!("start IPC: {e}"))?;
-        Ok(Self {
-            endpoint,
-            wake,
-            thread: Some(thread),
-        })
+        Ok((
+            Self {
+                state,
+                endpoint,
+                wake,
+                thread: Some(thread),
+            },
+            requests,
+        ))
     }
 
     pub fn shutdown(&mut self) -> Result<(), String> {
@@ -239,48 +265,89 @@ impl Drop for Server {
 
 struct Client {
     stream: UnixStream,
-    reply: [u8; BUFFER],
-    pending: std::ops::Range<usize>,
+    incoming: framing::Incoming,
+    reply: Vec<u8>,
+    written: usize,
+    pending: Option<Pending>,
+    stop_deadline: Option<Instant>,
 }
 
 impl Client {
-    fn advance(&mut self, handler: Handler) -> io::Result<bool> {
-        if self.pending.is_empty() {
-            let mut input = [0; BUFFER];
-            let count = self.stream.read(&mut input)?;
-            if count == 0 {
-                return Ok(false);
-            }
-            self.pending = 0..handler(&input[..count], &mut self.reply);
-            if self.pending.end > BUFFER {
-                return Ok(false);
+    fn advance(&mut self, handler: Handler, context: &Context) -> io::Result<bool> {
+        if self.reply.is_empty() {
+            match self.incoming.advance(&mut self.stream)? {
+                framing::Progress::Closed => return Ok(false),
+                framing::Progress::Partial => (),
+                framing::Progress::Complete => {
+                    let payload = self.incoming.take();
+                    match handler(&payload, context) {
+                        Action::Reply(response) => self.reply = framing::encode(&response)?,
+                        Action::Wait(pending) => self.pending = Some(pending),
+                        Action::Stop(response) => {
+                            self.reply = framing::encode(&response)?;
+                            self.stop_deadline = Some(Instant::now() + Duration::from_secs(1));
+                        }
+                    }
+                    self.written = 0;
+                }
             }
         } else {
-            let count = self.stream.write(&self.reply[self.pending.clone()])?;
+            let count = self.stream.write(&self.reply[self.written..])?;
             if count == 0 {
                 return Ok(false);
             }
-            self.pending.start += count;
+            self.written += count;
+            if self.written == self.reply.len() {
+                self.reply.clear();
+                if self.stop_deadline.take().is_some() {
+                    context.stop.store(true, Ordering::Relaxed);
+                }
+            }
         }
         Ok(true)
     }
 }
 
-fn serve(listener: UnixListener, interrupt: UnixStream, handler: Handler) -> io::Result<()> {
+fn serve(
+    listener: UnixListener,
+    interrupt: UnixStream,
+    handler: Handler,
+    context: Context,
+) -> io::Result<()> {
     let mut clients: Vec<Client> = Vec::with_capacity(MAX_CLIENTS);
     loop {
+        // Check bounded acknowledgements only while a transition is outstanding.
+        let mut timeout = PollTimeout::NONE;
+        for client in &mut clients {
+            if let Some(response) = client.pending.as_ref().and_then(Pending::check) {
+                client.pending = None;
+                client.reply = framing::encode(&response)?;
+            }
+            if client
+                .stop_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                context.stop.store(true, Ordering::Relaxed);
+                client.stop_deadline = None;
+            }
+            if client.pending.is_some() || client.stop_deadline.is_some() {
+                timeout = PollTimeout::from(25u16);
+            }
+        }
         let mut fds = Vec::with_capacity(MAX_CLIENTS + 2);
         fds.push(PollFd::new(interrupt.as_fd(), PollFlags::POLLIN));
         fds.push(PollFd::new(listener.as_fd(), PollFlags::POLLIN));
         for client in &clients {
-            let interest = if client.pending.is_empty() {
+            let interest = if client.pending.is_some() {
+                PollFlags::empty()
+            } else if client.reply.is_empty() {
                 PollFlags::POLLIN
             } else {
                 PollFlags::POLLOUT
             };
             fds.push(PollFd::new(client.stream.as_fd(), interest));
         }
-        match poll(&mut fds, PollTimeout::NONE) {
+        match poll(&mut fds, timeout) {
             Err(Errno::EINTR) => continue,
             Err(e) => return Err(e.into()),
             Ok(_) => (),
@@ -301,7 +368,12 @@ fn serve(listener: UnixListener, interrupt: UnixStream, handler: Handler) -> io:
         // Reverse iteration keeps the indices valid when removing a peer.
         for index in (0..clients.len()).rev() {
             if ready[index] {
-                match clients[index].advance(handler) {
+                if clients[index].pending.is_some() {
+                    // Only hangup/error can fire with an empty interest mask.
+                    clients.swap_remove(index);
+                    continue;
+                }
+                match clients[index].advance(handler, &context) {
                     Ok(true) => (),
                     Err(e)
                         if matches!(
@@ -309,7 +381,9 @@ fn serve(listener: UnixListener, interrupt: UnixStream, handler: Handler) -> io:
                             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                         ) => {}
                     _ => {
-                        clients.swap_remove(index);
+                        if clients.swap_remove(index).stop_deadline.is_some() {
+                            context.stop.store(true, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -320,8 +394,11 @@ fn serve(listener: UnixListener, interrupt: UnixStream, handler: Handler) -> io:
                     stream.set_nonblocking(true)?;
                     clients.push(Client {
                         stream,
-                        reply: [0; BUFFER],
-                        pending: 0..0,
+                        incoming: framing::Incoming::default(),
+                        reply: Vec::new(),
+                        written: 0,
+                        pending: None,
+                        stop_deadline: None,
                     });
                 }
                 Ok(_) => (), // Close excess connections immediately.
@@ -339,4 +416,4 @@ fn serve(listener: UnixListener, interrupt: UnixStream, handler: Handler) -> io:
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

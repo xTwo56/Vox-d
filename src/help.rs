@@ -14,6 +14,10 @@ Commands
   capture       Check microphone capture
   listen        Transcribe microphone speech
   daemon        Run as a foreground daemon
+  status        Show daemon state, uptime and microphone activity
+  pause         Release the daemon microphone
+  resume        Resume daemon capture
+  stop          Request graceful daemon shutdown
   transcribe    Transcribe a WAV file
 
 Run `voxd <command> --help` for command options.";
@@ -34,6 +38,10 @@ VOXD_ASR_MODEL supplies the default model path.";
 
 pub fn command(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match name {
+        "status" => ("", "Show daemon state, uptime and microphone activity.", ""),
+        "pause" => ("", "Pause capture and release the microphone.", ""),
+        "resume" => ("", "Resume capture and verify the microphone.", ""),
+        "stop" => ("", "Request graceful shutdown of the daemon.", ""),
         "devices" => (
             "",
             "List microphones. Use -v for Pulse IDs and -vv for capabilities.",
