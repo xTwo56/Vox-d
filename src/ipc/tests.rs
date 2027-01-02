@@ -462,20 +462,59 @@ fn saturated_controls_leave_status_and_stop_available() {
 }
 
 impl Runtime {
-    pub(crate) fn subscribe(&self) -> UnixStream {
+    fn request(&self, method: Method, id: u64) -> (UnixStream, Outcome) {
         let mut peer = self.peer();
         write_message(
             &mut peer,
             &Request {
                 version: VERSION,
-                id: 19,
-                method: Method::Subscribe,
+                id,
+                method,
             },
         )
         .unwrap();
+        let response: Response = read_message(&mut peer).unwrap();
+        assert_eq!((response.version, response.id), (VERSION, Some(id)));
+        (peer, response.outcome)
+    }
+
+    pub(crate) fn call(&self, method: Method, id: u64) -> Outcome {
+        self.request(method, id).1
+    }
+
+    pub(crate) fn command(&self, method: Method) -> ResultValue {
+        match self.call(method, 1) {
+            Outcome::Ok { result } => result,
+            Outcome::Error { error } => panic!("control failed: {error:?}"),
+        }
+    }
+
+    pub(crate) fn assert_status(&self, expected: State, active: bool) {
+        let ResultValue::Status {
+            state,
+            microphone_active,
+            ..
+        } = self.command(Method::Status)
+        else {
+            panic!("missing status")
+        };
+        assert_eq!((state, microphone_active), (expected, active));
+    }
+
+    pub(crate) fn stats(&self) -> Box<crate::metrics::Snapshot> {
+        let ResultValue::Stats(stats) = self.command(Method::Stats) else {
+            panic!("missing metrics snapshot")
+        };
+        stats
+    }
+
+    pub(crate) fn subscribe(&self) -> UnixStream {
+        let (peer, outcome) = self.request(Method::Subscribe, 19);
         assert_eq!(
-            read_message::<Response>(&mut peer).unwrap(),
-            dispatch::success(19, ResultValue::Subscribed)
+            outcome,
+            Outcome::Ok {
+                result: ResultValue::Subscribed
+            }
         );
         peer
     }
@@ -530,27 +569,6 @@ fn subscriptions_order_events_without_replay_and_drain_on_shutdown() {
         }
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     }
-}
-
-#[test]
-fn stalled_reader_overflows_independently_of_fast_reader_and_control() {
-    let dir = Runtime::new();
-    let server = dir.start().unwrap();
-    let mut slow = dir.subscribe();
-    let mut fast = dir.subscribe();
-    for id in 1..=48 {
-        publish(&server, id, "x".repeat(48000));
-        let protocol::Event::Transcript { sequence_id, .. } = read_message(&mut fast).unwrap();
-        assert_eq!(sequence_id, id);
-    }
-    exchange(&mut dir.peer(), 99);
-    let buffered = io::copy(&mut slow, &mut io::sink()).unwrap();
-    assert!(buffered < 48 * 48000);
-    drop(fast);
-    let mut replacement = dir.subscribe();
-    publish(&server, 49, "fresh".into());
-    let protocol::Event::Transcript { sequence_id, .. } = read_message(&mut replacement).unwrap();
-    assert_eq!(sequence_id, 49);
 }
 
 #[test]

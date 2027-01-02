@@ -32,9 +32,73 @@ fn done(id: u64) -> CompletedSegment {
     }
 }
 
+// Two three-second speech clips separated by silence. Keep the second
+// segment open so the caller can exercise pause or shutdown semantics.
+pub(super) fn play_fixture(
+    live: &mut Live<'_>,
+    mut ready: impl FnMut(),
+    mut on_silence: impl FnMut(u128, u128),
+) -> Result<(Segmenter, crate::metrics::Capture), String> {
+    gst::init().unwrap();
+    let source = gst_app::AppSrc::builder()
+        .format(gst::Format::Time)
+        .caps(&canonical())
+        .build();
+    let mut stream = AudioPipeline::new(source.clone().upcast(), &canonical())?;
+    stream.sink().set_leaky_type(gst_app::AppLeakyType::None);
+    stream.start()?;
+    let fixture = include_bytes!("../../../../tests/fixtures/jfk-speech.s16le");
+    let pcm = [&fixture[..], &[0; 32000], &fixture[..]].concat();
+    let mut buffer = gst::Buffer::from_mut_slice(pcm);
+    buffer.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+    buffer
+        .get_mut()
+        .unwrap()
+        .set_duration(gst::ClockTime::from_seconds(7));
+    source.push_buffer(buffer).unwrap();
+    source.end_of_stream().unwrap();
+    let mut vad = Detector::new(Sensitivity::default());
+    let mut segments = Segmenter::default();
+    let mut capture = crate::metrics::Capture::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "fixture did not reach EOS");
+        live.check()?;
+        match stream.poll()? {
+            Delivery::Audio(chunk) => {
+                let frame = vad.classify(chunk)?;
+                if frame.chunk.sequence == 0 {
+                    ready();
+                }
+                capture.speech_frames += u64::from(frame.speech);
+                capture.non_speech_frames += u64::from(!frame.speech);
+                if let Some(completed) = segments.push(frame) {
+                    assert_eq!(completed.reason, Termination::Silence);
+                    let start = completed.segment.start().as_millis();
+                    let end = completed.segment.end().as_millis();
+                    live.submit(completed)?;
+                    capture.segments += 1;
+                    on_silence(start, end);
+                }
+            }
+            Delivery::Pending => (),
+            Delivery::End => break,
+        }
+    }
+    capture.chunks = stream.chunks();
+    capture.gap_chunks = stream.gaps();
+    capture.dropped_buffers = stream.sink().dropped();
+    capture.discontinuities = stream.discontinuities();
+    capture.interrupted_segments = segments.interrupted();
+    capture.rejected_segments = segments.rejected();
+    stream.stop()?;
+    assert_eq!(capture.segments, 1);
+    assert!(segments.active().is_some());
+    Ok((segments, capture))
+}
+
 #[test]
 fn synthetic_stream_delivers_during_silence_and_drains_shutdown_speech() {
-    gst::init().unwrap();
     let worker =
         Worker::spawn(Capacity::default(), || Ok(|s: &Segment| Ok(transcript(s)))).unwrap();
     let (write, lines) = channel();
@@ -42,50 +106,18 @@ fn synthetic_stream_delivers_during_silence_and_drains_shutdown_speech() {
     worker
         .listen(
             |live| {
-                let source = gst_app::AppSrc::builder()
-                    .format(gst::Format::Time)
-                    .caps(&canonical())
-                    .build();
-                let mut stream = AudioPipeline::new(source.clone().upcast(), &canonical())?;
-                stream.sink().set_leaky_type(gst_app::AppLeakyType::None);
-                stream.start()?;
-                let fixture = include_bytes!("../../../../tests/fixtures/jfk-speech.s16le");
-                let pcm = [&fixture[..], &[0; 32000], &fixture[..]].concat();
-                let mut buffer = gst::Buffer::from_mut_slice(pcm);
-                buffer.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
-                buffer
-                    .get_mut()
-                    .unwrap()
-                    .set_duration(gst::ClockTime::from_seconds(7));
-                source.push_buffer(buffer).unwrap();
-                source.end_of_stream().unwrap();
-                let mut vad = Detector::new(Sensitivity::default());
-                let mut segments = Segmenter::default();
-                let mut emitted = 0;
-                loop {
-                    live.check()?;
-                    match stream.poll()? {
-                        Delivery::Audio(chunk) => {
-                            if let Some(completed) = segments.push(vad.classify(chunk)?) {
-                                assert_eq!(completed.reason, Termination::Silence);
-                                let start = completed.segment.start().as_millis();
-                                let end = completed.segment.end().as_millis();
-                                live.submit(completed)?;
-                                // No subsequent submission or poll can trigger delivery.
-                                let line = lines.recv().unwrap();
-                                assert!(line.starts_with(&format!(
-                                    "[id=1 start_ms={start} end_ms={end}] "
-                                )));
-                                emitted += 1;
-                            }
-                        }
-                        Delivery::Pending => (),
-                        Delivery::End => break,
-                    }
-                }
-                assert_eq!(emitted, 1);
-                live.submit(segments.end_capture(CaptureEnd::Shutdown).unwrap())?;
-                stream.stop()
+                let (mut segments, _) = play_fixture(
+                    live,
+                    || {},
+                    |start, end| {
+                        // No subsequent submission or poll can trigger delivery.
+                        let line = lines.recv_timeout(Duration::from_secs(5)).unwrap();
+                        assert!(
+                            line.starts_with(&format!("[id=1 start_ms={start} end_ms={end}] "))
+                        );
+                    },
+                )?;
+                live.submit(segments.end_capture(CaptureEnd::Shutdown).unwrap())
             },
             Lines(Vec::new(), write),
             |msg| log.send(msg.to_owned()).unwrap(),
@@ -907,61 +939,19 @@ mod sessions {
 
     #[test]
     fn socket_controls_drive_real_sessions_and_acknowledge_stop() {
-        use crate::ipc::{
-            framing::{read_message, write_message},
-            protocol::*,
-            tests::Runtime,
-        };
+        use crate::ipc::{framing::read_message, protocol::*, tests::Runtime};
         let dir = Runtime::new();
         let stop = Arc::new(AtomicBool::new(false));
         let (server, requests) = dir.controlled(stop.clone());
         let mut subscriber = dir.subscribe();
-        let (ready, started) = channel();
-        let mut attempts = 0;
-        let call = |method, id| {
-            let mut peer = dir.peer();
-            write_message(
-                &mut peer,
-                &Request {
-                    version: VERSION,
-                    id,
-                    method,
-                },
-            )
-            .unwrap();
-            let response: Response = read_message(&mut peer).unwrap();
-            assert_eq!(response.id, Some(id));
-            response.outcome
-        };
+        let (negotiating, pending) = sync_channel(1);
+        let (release, gate) = sync_channel(1);
         let ok = |result| Outcome::Ok { result };
-        let snapshot = || {
-            let Outcome::Ok {
-                result: ResultValue::Stats(stats),
-            } = call(Method::Stats, 20)
-            else {
-                panic!("missing metrics snapshot");
-            };
-            stats
-        };
-        assert!(snapshot().asr.is_none());
-        let status = |expected, active| {
-            let Outcome::Ok {
-                result:
-                    ResultValue::Status {
-                        state,
-                        microphone_active,
-                        ..
-                    },
-            } = call(Method::Status, 1)
-            else {
-                panic!("missing status")
-            };
-            assert_eq!((state, microphone_active), (expected, active));
-        };
+        assert!(dir.stats().asr.is_none());
         use runtime::State;
-        status(State::Starting, false);
+        dir.assert_status(State::Starting, false);
         assert!(matches!(
-            call(Method::Pause, 2),
+            dir.call(Method::Pause, 2),
             Outcome::Error {
                 error: ProtocolError {
                     code: ErrorCode::InvalidState,
@@ -970,8 +960,10 @@ mod sessions {
             }
         ));
         thread::scope(|scope| {
-            let daemon = scope.spawn(|| {
-                runtime::run_reporting(
+            let stop = stop.clone();
+            let daemon = scope.spawn(move || {
+                let mut attempts = 0;
+                let result = runtime::run_reporting(
                     (Mode::Daemon, Some(server)),
                     &stop,
                     stats(),
@@ -982,50 +974,43 @@ mod sessions {
                             if attempts == 2 {
                                 return Err("negotiation failed".into());
                             }
+                            if attempts == 3 {
+                                negotiating.send(()).unwrap();
+                                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                            }
                             lifecycle.ready();
-                            let counters = lifecycle.capture_counters().unwrap();
-                            counters.publish(
-                                counters.snapshot(),
-                                crate::metrics::Capture {
-                                    chunks: 6,
-                                    speech_frames: 4,
-                                    segments: 1,
-                                    ..Default::default()
-                                },
-                            );
                             live.submit(done(attempts))?;
-                            ready.send(()).unwrap();
                             until_pause(live, lifecycle)?;
                             Ok(())
                         })
                     },
                     io::sink(),
                     |_, _| {},
-                )
+                );
+                assert_eq!(attempts, 3);
+                result
             });
-            started.recv_timeout(Duration::from_secs(3)).unwrap();
             let Event::Transcript {
                 session_id: initial,
                 sequence_id,
                 ..
             } = read_message(&mut subscriber).unwrap();
             assert_eq!(sequence_id, 1);
-            status(State::Running, true);
-            let other = scope.spawn(|| call(Method::Status, 3));
-            assert_eq!(call(Method::Pause, 4), ok(ResultValue::Paused));
+            dir.assert_status(State::Running, true);
+            let other = scope.spawn(|| dir.call(Method::Status, 3));
+            assert_eq!(dir.call(Method::Pause, 4), ok(ResultValue::Paused));
             assert!(matches!(
                 other.join().unwrap(),
                 Outcome::Ok {
                     result: ResultValue::Status { .. }
                 }
             ));
-            status(State::Paused, false);
-            let paused = snapshot();
-            assert_eq!(paused.capture.chunks, 6);
+            dir.assert_status(State::Paused, false);
+            let paused = dir.stats();
             assert_eq!(paused.asr.as_ref().unwrap().completed, 1);
-            assert_eq!(call(Method::Pause, 5), ok(ResultValue::Paused));
+            assert_eq!(dir.call(Method::Pause, 5), ok(ResultValue::Paused));
             assert!(matches!(
-                call(Method::Resume, 6),
+                dir.call(Method::Resume, 6),
                 Outcome::Error {
                     error: ProtocolError {
                         code: ErrorCode::TransitionFailed,
@@ -1033,8 +1018,24 @@ mod sessions {
                     }
                 }
             ));
-            status(State::Paused, false);
-            assert_eq!(call(Method::Resume, 7), ok(ResultValue::Running));
+            dir.assert_status(State::Paused, false);
+            // Hold capture negotiation open until the other requests
+            // complete, so the IPC loop must handle them concurrently.
+            let resume = scope.spawn(|| dir.call(Method::Resume, 7));
+            pending.recv_timeout(Duration::from_secs(3)).unwrap();
+            dir.assert_status(State::Starting, false);
+            assert_eq!(dir.stats().asr, paused.asr);
+            assert!(matches!(
+                dir.call(Method::Pause, 11),
+                Outcome::Error {
+                    error: ProtocolError {
+                        code: ErrorCode::InvalidState,
+                        ..
+                    }
+                }
+            ));
+            release.send(()).unwrap();
+            assert_eq!(resume.join().unwrap(), ok(ResultValue::Running));
             let Event::Transcript {
                 session_id,
                 sequence_id,
@@ -1042,32 +1043,125 @@ mod sessions {
             } = read_message(&mut subscriber).unwrap();
             assert!(session_id > initial);
             assert_eq!(sequence_id, 2);
-            let resumed = snapshot();
-            assert_eq!(resumed.capture.chunks, 12);
-            assert_eq!(resumed.capture.segments, 2);
+            let resumed = dir.stats();
             assert!(resumed.ipc.requests > paused.ipc.requests);
             let asr = resumed.asr.unwrap();
             assert_eq!((asr.submitted, asr.completed), (2, 2));
             assert_eq!(asr.queue_wait.unwrap().samples, 2);
             assert_eq!(asr.inference.unwrap().total_us, 26_000);
-            assert_eq!(call(Method::Resume, 8), ok(ResultValue::Running));
-            status(State::Running, true);
-            assert_eq!(call(Method::Pause, 9), ok(ResultValue::Paused));
-            assert_eq!(call(Method::Stop, 10), ok(ResultValue::ShutdownRequested));
+            assert_eq!(dir.call(Method::Resume, 8), ok(ResultValue::Running));
+            dir.assert_status(State::Running, true);
+            assert_eq!(dir.call(Method::Pause, 9), ok(ResultValue::Paused));
+            assert_eq!(
+                dir.call(Method::Stop, 10),
+                ok(ResultValue::ShutdownRequested)
+            );
             daemon.join().unwrap().unwrap();
         });
         assert!(stop.load(Relaxed));
-        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn stalled_subscriber_is_evicted_without_losing_asr_results_or_control() {
+        use crate::ipc::{
+            framing::read_message,
+            protocol::{Event, Method, ResultValue},
+            tests::Runtime,
+        };
+        const BURST: u64 = 48;
+        const BYTES: usize = 48_000;
+        let dir = Runtime::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (server, requests) = dir.controlled(stop.clone());
+        let mut slow = dir.subscribe();
+        let mut fast = dir.subscribe();
+        // Pace input with the healthy client. Only the stalled subscriber
+        // should accumulate a backlog, regardless of thread scheduling.
+        let (send, input) = sync_channel(1);
+        thread::scope(|scope| {
+            let daemon = scope.spawn(move || {
+                runtime::run_reporting(
+                    (Mode::Daemon, Some(server)),
+                    &stop,
+                    stats(),
+                    || {
+                        Worker::spawn(
+                            Capacity {
+                                requests: 1,
+                                results: 1,
+                            },
+                            || {
+                                Ok(|s: &Segment| {
+                                    let mut result = transcript(s);
+                                    result.text = "private!".repeat(BYTES / 8);
+                                    Ok(result)
+                                })
+                            },
+                        )
+                        .map_err(|e| format!("{e:?}"))
+                    },
+                    |live, state| {
+                        state.daemon_sessions(live, requests, |live, state| {
+                            state.ready();
+                            for _ in 0..=BURST {
+                                let id = input.recv_timeout(Duration::from_secs(5)).unwrap();
+                                live.submit(done(id))?;
+                            }
+                            until_pause(live, state)?;
+                            Ok(())
+                        })
+                    },
+                    io::sink(),
+                    |_, message| {
+                        let line = message.to_string();
+                        assert!(!line.contains("private!"));
+                        // The synthetic PCM consists of repeated ID samples.
+                        assert!(!line.contains("[1, 1, 1, 1, 1, 1, 1, 1"));
+                    },
+                )
+            });
+            for id in 1..=BURST {
+                send.send(id).unwrap();
+                let Event::Transcript {
+                    sequence_id, text, ..
+                } = read_message(&mut fast).unwrap();
+                assert_eq!(sequence_id, id);
+                assert_eq!(text.len(), BYTES);
+            }
+            assert_eq!(dir.command(Method::Ping), ResultValue::Pong);
+            let buffered = io::copy(&mut slow, &mut io::sink()).unwrap();
+            assert!(buffered < BURST * BYTES as u64);
+            let snapshot = dir.stats();
+            assert_eq!(snapshot.ipc.limited, 1);
+            let asr = snapshot.asr.unwrap();
+            assert_eq!(
+                (asr.completed, asr.rejected, asr.queue_high_watermark),
+                (BURST, 0, 1)
+            );
+
+            let mut replacement = dir.subscribe();
+            send.send(BURST + 1).unwrap();
+            for peer in [&mut replacement, &mut fast] {
+                let Event::Transcript { sequence_id, .. } = read_message(peer).unwrap();
+                assert_eq!(sequence_id, BURST + 1);
+            }
+            assert_eq!(dir.command(Method::Stop), ResultValue::ShutdownRequested);
+            daemon.join().unwrap().unwrap();
+        });
+        assert!(!dir.socket().exists());
     }
 
     #[test]
     fn sleep_discards_inference_then_retries_capture_with_the_same_worker_and_subscriber() {
-        use crate::ipc::{framing::read_message, protocol::Event, tests::Runtime};
+        use crate::ipc::{
+            framing::read_message,
+            protocol::{ErrorCode, Event, Method, Outcome, ProtocolError, ResultValue},
+            tests::Runtime,
+        };
         let dir = Runtime::new();
         let stop = Arc::new(AtomicBool::new(false));
         let (server, requests) = dir.controlled(stop.clone());
         let sleep = requests.sleep.clone();
-        let metrics = server.metrics.clone();
         let mut subscriber = dir.subscribe();
         let (entered, started) = sync_channel(1);
         let (release, wait) = sync_channel(1);
@@ -1113,13 +1207,35 @@ mod sessions {
                                 state.ready();
                                 live.submit(done(3))?;
                                 release.send(()).unwrap();
-                                stop.store(true, Relaxed);
+                                let Event::Transcript {
+                                    session_id,
+                                    sequence_id,
+                                    text,
+                                    ..
+                                } = read_message(&mut subscriber).unwrap();
+                                assert_eq!(sequence_id, 3);
+                                assert!(session_id > 1);
+                                assert_eq!(text, "3");
+                                let metrics = dir.stats();
+                                assert_eq!(metrics.recovery.failures, 2);
+                                assert_eq!(metrics.recovery.recoveries, 1);
+                                let asr = metrics.asr.unwrap();
+                                assert_eq!(
+                                    (asr.submitted, asr.discarded, asr.completed),
+                                    (3, 2, 1)
+                                );
+                                assert_eq!(
+                                    dir.command(Method::Stop),
+                                    ResultValue::ShutdownRequested
+                                );
+                                state.wait_for_control(live, Duration::from_secs(5))?;
                             }
                             _ => panic!("unexpected reacquisition"),
                         }
                         Ok(())
                     },
                     |_, _, delay| {
+                        dir.assert_status(runtime::State::Recovering, false);
                         delays.push(delay.as_secs());
                         Ok(())
                     },
@@ -1129,6 +1245,16 @@ mod sessions {
             |_, message| {
                 let line = message.to_string();
                 if line == "state=Suspended" {
+                    dir.assert_status(runtime::State::Suspended, false);
+                    assert!(matches!(
+                        dir.call(Method::Resume, 2),
+                        Outcome::Error {
+                            error: ProtocolError {
+                                code: ErrorCode::InvalidState,
+                                ..
+                            }
+                        }
+                    ));
                     sleep.notify(false);
                     sleep.notify(false);
                 }
@@ -1137,10 +1263,6 @@ mod sessions {
         )
         .unwrap();
         assert_eq!(delays, [1, 2]);
-        assert_eq!(metrics.recovery_failures.load(Relaxed), 2);
-        assert_eq!(metrics.recoveries.load(Relaxed), 1);
-        let asr = metrics.asr.get().unwrap().snapshot();
-        assert_eq!((asr.submitted, asr.discarded, asr.completed), (3, 2, 1));
         let states: Vec<_> = events
             .try_iter()
             .filter(|s| s.starts_with("state="))
@@ -1158,15 +1280,7 @@ mod sessions {
                 "state=Stopped"
             ]
         );
-        let Event::Transcript {
-            session_id,
-            sequence_id,
-            text,
-            ..
-        } = read_message(&mut subscriber).unwrap();
-        assert_eq!(sequence_id, 3);
-        assert!(session_id > 1);
-        assert_eq!(text, "3");
+        assert!(!dir.socket().exists());
     }
 
     #[test]
