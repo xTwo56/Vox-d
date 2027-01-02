@@ -419,6 +419,33 @@ fn capture(
         .live
         .as_ref()
         .is_some_and(|(_, state)| state.daemon_capture());
+    let counters = session
+        .live
+        .as_ref()
+        .and_then(|(_, state)| state.capture_counters());
+    let baseline = counters.as_ref().map(|c| c.snapshot()).unwrap_or_default();
+    let publish = |stream: &AudioPipeline,
+                   vad: &Option<VadStats>,
+                   segments: &Option<SegmentStats>,
+                   segmenter: &Segmenter| {
+        if let Some(counters) = &counters {
+            counters.publish(
+                baseline,
+                voxd::metrics::Capture {
+                    chunks: stream.chunks(),
+                    dropped_buffers: stream.sink().dropped(),
+                    gap_chunks: stream.gaps(),
+                    discontinuities: stream.discontinuities(),
+                    speech_frames: vad.as_ref().map_or(0, |v| v.speech),
+                    non_speech_frames: vad.as_ref().map_or(0, |v| v.non_speech),
+                    segments: segments.as_ref().map_or(0, |s| s.emitted),
+                    rejected_segments: segmenter.rejected(),
+                    split_segments: segments.as_ref().map_or(0, |s| s.split),
+                    interrupted_segments: segmenter.interrupted(),
+                },
+            );
+        }
+    };
     heartbeat();
     let start = Instant::now();
     let mut detector = Detector::new(processing.sensitivity);
@@ -430,8 +457,12 @@ fn capture(
     } else {
         Level::Normal
     });
-    let mut vad_stats = (enabled && options.vad_stats).then(VadStats::default);
-    let mut segment_stats = (enabled && options.segment_stats).then(SegmentStats::default);
+    let mut vad_stats =
+        (counters.is_some() || enabled && options.vad_stats).then(VadStats::default);
+    let mut previous_vad = VadStats::default();
+    let mut published = start;
+    let mut segment_stats =
+        (counters.is_some() || enabled && options.segment_stats).then(SegmentStats::default);
     let mut levels = (enabled && options.audio_levels).then(AudioLevels::default);
     let stats_level = if options.vad_stats || options.segment_stats || options.audio_levels {
         Level::Normal
@@ -586,6 +617,10 @@ fn capture(
                 }
                 Delivery::Pending => (),
             }
+            if counters.is_some() && published.elapsed() >= REFRESH {
+                publish(&stream, &vad_stats, &segment_stats, &segmenter);
+                published = Instant::now();
+            }
             if report.elapsed() >= processing.diagnostics.interval {
                 if !daemon {
                     check_route(source, id, false)?;
@@ -596,9 +631,14 @@ fn capture(
                         "Capture",
                         last_pts,
                         levels.as_mut().map(std::mem::take),
-                        vad_stats.as_mut().map(std::mem::take),
+                        options
+                            .vad_stats
+                            .then(|| vad_stats.as_ref().map(|vad| previous_vad.delta(vad)))
+                            .flatten(),
                     );
-                    if let Some(stats) = &segment_stats {
+                    if options.segment_stats
+                        && let Some(stats) = &segment_stats
+                    {
                         stats.append(&mut line, &segmenter);
                     }
                     output.try_diagnostic(stats_level, format_args!("{line}"))?;
@@ -611,10 +651,12 @@ fn capture(
     if pausing {
         // Drop the segmenter, detector and pipeline with all buffered audio.
         // The runtime acknowledges only after execute also drops the provider.
+        publish(&stream, &vad_stats, &segment_stats, &segmenter);
         return stream.stop().map_err(Into::into);
     }
     if daemon && let Err(CaptureError::Unavailable(error)) = &result {
         // Never turn a disconnected stream's partial speech into a request.
+        publish(&stream, &vad_stats, &segment_stats, &segmenter);
         if let Err(cleanup) = stream.stop() {
             return Err(format!("{error}, {cleanup}").into());
         }
@@ -627,6 +669,7 @@ fn capture(
         .map(|completed| session.complete(completed, &mut segment_stats))
         .transpose();
 
+    publish(&stream, &vad_stats, &segment_stats, &segmenter);
     let summary_level = if daemon { Level::Verbose } else { stats_level };
     let totals = output.enabled(summary_level).then(|| {
         let mut totals = stats(
@@ -634,9 +677,15 @@ fn capture(
             "Final",
             last_pts,
             levels.as_mut().map(std::mem::take),
-            vad_stats,
+            if options.vad_stats {
+                vad_stats.as_ref().map(|vad| previous_vad.delta(vad))
+            } else {
+                None
+            },
         );
-        if let Some(stats) = &segment_stats {
+        if options.segment_stats
+            && let Some(stats) = &segment_stats
+        {
             stats.append(&mut totals, &segmenter);
         }
         totals
@@ -660,7 +709,7 @@ fn capture(
         );
     }
     let reported = if let Some(totals) = totals
-        && (result.is_ok() || segment_stats.is_some())
+        && (result.is_ok() || enabled && options.segment_stats)
     {
         output.try_diagnostic(
             summary_level,
@@ -740,10 +789,20 @@ impl AudioLevels {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct VadStats {
     speech: u64,
     non_speech: u64,
+}
+
+impl VadStats {
+    fn delta(&mut self, current: &Self) -> Self {
+        let previous = std::mem::replace(self, *current);
+        Self {
+            speech: current.speech - previous.speech,
+            non_speech: current.non_speech - previous.non_speech,
+        }
+    }
 }
 
 #[derive(Default)]

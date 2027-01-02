@@ -389,6 +389,8 @@ fn saturated_controls_leave_status_and_stop_available() {
     let (control, _requests) = runtime::controls();
     let context = Context {
         control,
+        metrics: Default::default(),
+        counts: Default::default(),
         started: Instant::now(),
         state: Arc::new(Mutex::new(State::Running)),
         stop: Arc::new(AtomicBool::new(false)),
@@ -427,6 +429,16 @@ fn saturated_controls_leave_status_and_stop_available() {
                     state: State::Running,
                     ..
                 }
+            },
+            ..
+        })
+    ));
+    assert!(matches!(
+        submit(Method::Stats, 5),
+        Action::Reply(Response {
+            id: Some(5),
+            outcome: Outcome::Ok {
+                result: ResultValue::Stats(_)
             },
             ..
         })
@@ -719,6 +731,31 @@ fn request_budget_and_diagnostics_use_fixed_windows_and_only_counts() {
             "IPC unauthorized=0 limited=0 invalid=1 expired=0",
             "IPC unauthorized=0 limited=0 invalid=2 expired=0"
         ]
+    );
+    write_message(
+        &mut peer,
+        &Request {
+            version: VERSION,
+            id: 42,
+            method: Method::Stats,
+        },
+    )
+    .unwrap();
+    let response: Response = read_message(&mut peer).unwrap();
+    assert_eq!(response.id, Some(42));
+    let Outcome::Ok {
+        result: ResultValue::Stats(metrics),
+    } = response.outcome
+    else {
+        panic!("missing IPC metrics");
+    };
+    assert_eq!(
+        (
+            metrics.ipc.connections,
+            metrics.ipc.requests,
+            metrics.ipc.invalid
+        ),
+        (1, 4, 3)
     );
 }
 

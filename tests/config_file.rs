@@ -868,7 +868,7 @@ fn control_cli_checks_daemon_and_correlates_replies() {
         command.env("XDG_RUNTIME_DIR", &dir.0).arg(name);
         command
     };
-    for name in ["status", "pause", "resume", "stop", "subscribe"] {
+    for name in ["status", "stats", "pause", "resume", "stop", "subscribe"] {
         failure(
             cli(name).arg("-q").output().unwrap(),
             &["Daemon unavailable"],
@@ -948,6 +948,67 @@ fn control_cli_checks_daemon_and_correlates_replies() {
             assert_eq!(output.stdout, expected.as_bytes());
             assert!(output.stderr.is_empty());
         }
+    }
+    let mut normal = None;
+    for flags in [None, Some("-q"), Some("-v"), Some("-vv")] {
+        let child = cli("stats")
+            .args(flags)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let request: Request = read_message(&mut peer).unwrap();
+        assert_eq!(request.method, Method::Stats);
+        write_message(
+            &mut peer,
+            &Response {
+                version: VERSION,
+                id: Some(request.id),
+                outcome: Outcome::Ok {
+                    result: ResultValue::Stats(Box::new(voxd::metrics::Snapshot {
+                        asr: Some(voxd::metrics::Asr {
+                            queue_wait: Some(voxd::metrics::Timing {
+                                samples: 1,
+                                total_us: 0,
+                                max_us: 0,
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                },
+            },
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        match flags {
+            None => normal = Some(stdout.clone()),
+            Some("-q") => assert_eq!(Some(&stdout), normal.as_ref()),
+            _ => assert!(stdout.starts_with(normal.as_ref().unwrap())),
+        }
+        assert!(stdout.contains("0 chunks") && !stdout.contains('\x1b'));
+        assert_eq!(
+            stdout.contains("ASR queue"),
+            matches!(flags, Some("-v" | "-vv"))
+        );
+        assert_eq!(
+            stdout.contains("1 samples, 0 µs total"),
+            flags == Some("-vv")
+        );
+        assert_eq!(
+            stdout
+                .lines()
+                .any(|line| line.split_whitespace().eq(["Inference", "unavailable"])),
+            flags == Some("-vv")
+        );
+        assert_eq!(
+            stderr.contains("Connected"),
+            matches!(flags, Some("-v" | "-vv"))
+        );
     }
 }
 

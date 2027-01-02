@@ -197,6 +197,7 @@ pub struct Server {
     pub(crate) feed: Arc<Feed>,
     pub(crate) state: Arc<Mutex<State>>,
     counts: Arc<Counts>,
+    pub(crate) metrics: Arc<crate::metrics::Metrics>,
     endpoint: Endpoint,
     wake: UnixStream,
     thread: Option<JoinHandle<io::Result<()>>>,
@@ -207,6 +208,7 @@ impl Server {
         Reports {
             counts: self.counts.clone(),
             next: Instant::now(),
+            previous: Default::default(),
         }
     }
 
@@ -232,10 +234,13 @@ impl Server {
         ));
         let events = feed.clone();
         let counts = Arc::new(Counts::default());
-        let metrics = counts.clone();
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let ipc_counts = counts.clone();
         let state = Arc::new(Mutex::new(State::Starting));
         let context = Context {
             control,
+            metrics: metrics.clone(),
+            counts: counts.clone(),
             state: state.clone(),
             started: Instant::now(),
             stop: stop.clone(),
@@ -244,7 +249,7 @@ impl Server {
             .name("voxd-ipc".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(|| {
-                    serve(listener, interrupt, handler, context, events, metrics)
+                    serve(listener, interrupt, handler, context, events, ipc_counts)
                 })
                 .unwrap_or_else(|_| Err(io::Error::other("transport thread panicked")));
                 if result.is_err() {
@@ -258,6 +263,7 @@ impl Server {
                 state,
                 feed,
                 counts,
+                metrics,
                 endpoint,
                 wake,
                 thread: Some(thread),
@@ -437,6 +443,7 @@ impl Client {
                         return Ok(false);
                     }
                     self.deadline = None;
+                    counts.requests.fetch_add(1, Ordering::Relaxed);
                     let action = handler(&self.incoming.take(), context);
                     self.respond(action, feed, counts)?;
                     self.written = 0;
@@ -598,6 +605,7 @@ fn serve(
                     if authorize(&stream, geteuid().as_raw()).is_err() {
                         counts.unauthorized.fetch_add(1, Ordering::Relaxed);
                     } else if stream.set_nonblocking(true).is_ok() {
+                        counts.connections.fetch_add(1, Ordering::Relaxed);
                         clients.push(Client::new(stream));
                     }
                 }

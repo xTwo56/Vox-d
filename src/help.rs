@@ -15,6 +15,7 @@ Commands
   listen        Transcribe microphone speech
   daemon        Run as a foreground daemon
   subscribe     Stream completed daemon transcripts
+  stats         Show daemon operational metrics
   status        Show daemon state, uptime and microphone activity
   pause         Release the daemon microphone
   resume        Resume daemon capture
@@ -44,6 +45,7 @@ pub fn command(name: &str) -> Option<(&'static str, &'static str, &'static str)>
             "Stream live daemon transcripts until Ctrl+C or disconnect.",
             "",
         ),
+        "stats" => ("", "Show daemon operational metrics.", ""),
         "status" => ("", "Show daemon state, uptime and microphone activity.", ""),
         "pause" => ("", "Pause capture and release the microphone.", ""),
         "resume" => ("", "Resume capture and verify the microphone.", ""),

@@ -4,6 +4,7 @@ pub mod asr;
 pub mod chunk;
 mod daemon_lock;
 pub mod ipc;
+pub mod metrics;
 pub mod pipeline;
 pub mod runtime;
 pub mod segmentation;

@@ -12,6 +12,8 @@ use std::{
 pub(super) struct Context {
     pub state: Arc<Mutex<State>>,
     pub started: Instant,
+    pub metrics: Arc<crate::metrics::Metrics>,
+    pub counts: Arc<super::diagnostics::Counts>,
     pub control: Control,
     pub stop: Arc<AtomicBool>,
 }
@@ -85,6 +87,22 @@ pub(super) fn dispatch(payload: &[u8], context: &Context) -> Action {
             "Supported protocol version is 1",
         ));
     }
+    if request.method == Method::Stats {
+        let m = &context.metrics;
+        return Action::Reply(success(
+            id,
+            ResultValue::Stats(Box::new(crate::metrics::Snapshot {
+                uptime_secs: context.started.elapsed().as_secs(),
+                capture: m.capture.snapshot(),
+                asr: m.asr.get().map(|worker| worker.snapshot()),
+                recovery: crate::metrics::Recovery {
+                    failures: m.recovery_failures.load(Ordering::Relaxed),
+                    recoveries: m.recoveries.load(Ordering::Relaxed),
+                },
+                ipc: context.counts.snapshot(),
+            })),
+        ));
+    }
     let state = *context.state.lock().unwrap();
     Action::Reply(match request.method {
         Method::Subscribe
@@ -94,6 +112,7 @@ pub(super) fn dispatch(payload: &[u8], context: &Context) -> Action {
             error(Some(id), ErrorCode::InvalidState, "Daemon stopping")
         }
         Method::Subscribe => return Action::Subscribe(id),
+        Method::Stats => unreachable!("handled without locking runtime state"),
         Method::Ping => success(id, ResultValue::Pong),
         Method::Status => success(
             id,

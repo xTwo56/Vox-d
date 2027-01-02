@@ -70,7 +70,7 @@ struct Queued {
 }
 
 #[derive(Default)]
-struct Progress {
+pub(crate) struct Progress {
     cancel: AtomicBool,
     interrupt: AtomicBool,
     discard_through: AtomicU64,
@@ -80,8 +80,27 @@ struct Progress {
     completed: AtomicU64,
     empty: AtomicU64,
     failed: AtomicU64,
-    wait_us: AtomicU64,
-    max_wait_us: AtomicU64,
+    accepted: AtomicU64,
+    rejected: AtomicU64,
+    peak: AtomicU64,
+    wait: crate::metrics::Timings,
+    inference: crate::metrics::Timings,
+}
+
+impl Progress {
+    pub(crate) fn snapshot(&self) -> crate::metrics::Asr {
+        crate::metrics::Asr {
+            submitted: self.accepted.load(Relaxed),
+            rejected: self.rejected.load(Relaxed),
+            completed: self.completed.load(Relaxed),
+            empty: self.empty.load(Relaxed),
+            failed: self.failed.load(Relaxed),
+            discarded: self.discarded.load(Relaxed),
+            queue_high_watermark: self.peak.load(Relaxed),
+            queue_wait: self.wait.snapshot(),
+            inference: self.inference.snapshot(),
+        }
+    }
 }
 
 /// Sole owner of the channel endpoints and join handle. Use shutdown for
@@ -92,7 +111,7 @@ pub struct Worker {
     available: Option<SyncSender<()>>,
     capacity: u16,
     used: Cell<bool>,
-    progress: Arc<Progress>,
+    pub(crate) progress: Arc<Progress>,
     wake: SyncSender<()>,
     results: Option<Receiver<Response>>,
     thread: Option<JoinHandle<()>>,
@@ -172,9 +191,7 @@ impl Worker {
                             state.discarded.fetch_add(1, Relaxed);
                             continue;
                         }
-                        let wait = start.elapsed().as_micros() as u64;
-                        state.wait_us.fetch_add(wait, Relaxed);
-                        state.max_wait_us.fetch_max(wait, Relaxed);
+                        state.wait.observe(start.elapsed());
                     }
                     let result = infer(&segment).map_err(|message| RequestError {
                         message,
@@ -188,6 +205,9 @@ impl Worker {
                         continue;
                     }
                     if let Ok(transcript) = &result {
+                        if submitted.is_some() && transcript.language.is_some() {
+                            state.inference.observe(transcript.inference);
+                        }
                         state.completed.fetch_add(1, Relaxed);
                         // Standalone callers still receive a completion for every
                         // request. Live delivery only queues printable events.

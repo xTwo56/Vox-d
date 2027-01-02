@@ -53,9 +53,6 @@ pub struct Live<'a> {
     worker: &'a mut Worker,
     stopped: &'a dyn Fn() -> bool,
     diagnostic: &'a Reporter<'a>,
-    accepted: u64,
-    rejected: u64,
-    peak: u64,
 }
 
 impl Live<'_> {
@@ -76,7 +73,9 @@ impl Live<'_> {
 
     /// Assign IDs even to rejected segments so gaps are visible.
     pub fn submit(&mut self, done: CompletedSegment) -> Result<(), String> {
-        let id = self.accepted + self.rejected + 1;
+        let p = &self.worker.progress;
+        let accepted = p.accepted.load(Relaxed);
+        let id = accepted + p.rejected.load(Relaxed) + 1;
         let CompletedSegment { segment, reason } = done;
         let start = segment.start().as_millis();
         let end = segment.end().as_millis();
@@ -90,19 +89,20 @@ impl Live<'_> {
             .submit(Request { id, segment }, Some(Instant::now()))
         {
             Ok(()) => {
-                self.accepted += 1;
-                self.peak = self
-                    .peak
-                    .max((self.accepted - dequeued).min(self.worker.capacity.into()));
+                p.accepted.store(accepted + 1, Relaxed);
+                p.peak.fetch_max(
+                    (accepted + 1 - dequeued).min(self.worker.capacity.into()),
+                    Relaxed,
+                );
                 (Diagnostic::Debug, "accepted")
             }
             Err(TrySendError::Full(_)) => {
-                self.rejected += 1;
-                self.peak = self.worker.capacity.into();
+                p.rejected.fetch_add(1, Relaxed);
+                p.peak.store(self.worker.capacity.into(), Relaxed);
                 (Diagnostic::Warning, "rejected: ASR queue full")
             }
             Err(TrySendError::Disconnected(_)) => {
-                self.rejected += 1;
+                p.rejected.fetch_add(1, Relaxed);
                 (self.diagnostic)(
                     Diagnostic::Warning,
                     format_args!("id={id} rejected: ASR worker disconnected"),
@@ -123,7 +123,7 @@ impl Live<'_> {
     pub(crate) fn discard_pending(&mut self) {
         let p = &self.worker.progress;
         p.discard_through
-            .store(self.accepted + self.rejected, SeqCst);
+            .store(p.accepted.load(Relaxed) + p.rejected.load(Relaxed), SeqCst);
         p.interrupt.store(true, SeqCst);
         if let Some(inbox) = self.worker.incoming.upgrade() {
             let removed = inbox.lock().unwrap().try_iter().count() as u64;
@@ -215,13 +215,10 @@ impl Worker {
                 worker: &mut worker,
                 stopped: &|| delivery.output_failed.load(Relaxed) || consumer.is_finished(),
                 diagnostic,
-                accepted: 0,
-                rejected: 0,
-                peak: 0,
             };
             let captured = capture(&mut live);
             live.close();
-            let (accepted, rejected, peak) = (live.accepted, live.rejected, live.peak);
+            let accepted = worker.progress.accepted.load(Relaxed);
             let mut errors = Vec::new();
             if let Err(e) = captured {
                 errors.push(e);
@@ -276,13 +273,17 @@ impl Worker {
                 ));
             }
             if drain.stats {
+                let metrics = p.snapshot();
+                let wait = metrics.queue_wait.unwrap_or_default();
+                let rejected = metrics.rejected;
+                let peak = metrics.queue_high_watermark;
                 diagnostic(
                     Diagnostic::Statistics,
                     format_args!(
                         "ASR submitted={accepted} completed={completed} rejected={rejected} failed={} cancelled={cancelled} undelivered={undelivered} queue_high_watermark={peak} queue_wait_us={} queue_wait_max_us={} empty={empty} discarded={discarded} suppressed={suppressed}",
                         failed + fatal,
-                        p.wait_us.load(Relaxed),
-                        p.max_wait_us.load(Relaxed)
+                        wait.total_us,
+                        wait.max_us
                     ),
                 );
             }

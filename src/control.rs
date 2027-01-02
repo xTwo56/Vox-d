@@ -90,6 +90,7 @@ pub fn run(output: Output, name: &str) -> Result<(), String> {
                 "State       {state:?}\nUptime      {uptime_secs} s\nMicrophone  {activity}\n"
             ))
         }
+        (Method::Stats, ResultValue::Stats(stats)) => print_stats(output, &stats),
         (Method::Pause, ResultValue::Paused) => output.result(format_args!("Paused\n")),
         (Method::Resume, ResultValue::Running) => output.result(format_args!("Running\n")),
         (Method::Stop, ResultValue::ShutdownRequested) => {
@@ -97,6 +98,67 @@ pub fn run(output: Output, name: &str) -> Result<(), String> {
         }
         _ => Err("Unexpected daemon response for this command".into()),
     }
+}
+
+fn print_stats(output: Output, stats: &voxd::metrics::Snapshot) -> Result<(), String> {
+    let c = &stats.capture;
+    let r = &stats.recovery;
+    let i = &stats.ipc;
+    output.result(format_args!(
+        "Uptime         {} s\nAudio          {} chunks, {} dropped buffers\nSpeech         {} frames, {} segments\n",
+        stats.uptime_secs, c.chunks, c.dropped_buffers, c.speech_frames, c.segments,
+    ))?;
+    if let Some(a) = &stats.asr {
+        output.result(format_args!(
+            "Transcription  {} completed, {} failed\n",
+            a.completed, a.failed
+        ))?;
+    } else {
+        output.result(format_args!("Transcription  unavailable\n"))?;
+    }
+    output.result(format_args!(
+        "Recovery       {} failures, {} recoveries\nIPC            {} requests\n",
+        r.failures, r.recoveries, i.requests,
+    ))?;
+    if output.enabled(Level::Verbose) {
+        output.result(format_args!(
+            "\nCapture        {} gaps, {} discontinuities, {} non-speech frames\nSegmentation   {} rejected, {} splits, {} interrupted\nIPC            {} connections, {} limited, {} expired\n",
+            c.gap_chunks, c.discontinuities, c.non_speech_frames, c.rejected_segments,
+            c.split_segments, c.interrupted_segments, i.connections, i.limited, i.expired,
+        ))?;
+        if let Some(a) = &stats.asr {
+            output.result(format_args!(
+                "ASR queue      {} submitted, {} rejected, high watermark {}\nASR results    {} empty, {} discarded\n",
+                a.submitted, a.rejected, a.queue_high_watermark, a.empty, a.discarded,
+            ))?;
+        }
+    }
+    if output.enabled(Level::Debug) {
+        output.result(format_args!(
+            "IPC errors     {} unauthorized, {} invalid\n",
+            i.unauthorized, i.invalid
+        ))?;
+        for (label, timing) in [
+            (
+                "Queue wait",
+                stats.asr.as_ref().and_then(|a| a.queue_wait.as_ref()),
+            ),
+            (
+                "Inference",
+                stats.asr.as_ref().and_then(|a| a.inference.as_ref()),
+            ),
+        ] {
+            if let Some(t) = timing {
+                output.result(format_args!(
+                    "{label:14} {} samples, {} µs total, {} µs max\n",
+                    t.samples, t.total_us, t.max_us
+                ))?;
+            } else {
+                output.result(format_args!("{label:14} unavailable\n"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn subscribe(output: Output, stream: UnixStream) -> Result<(), String> {

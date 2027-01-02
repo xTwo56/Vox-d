@@ -934,6 +934,16 @@ mod sessions {
             response.outcome
         };
         let ok = |result| Outcome::Ok { result };
+        let snapshot = || {
+            let Outcome::Ok {
+                result: ResultValue::Stats(stats),
+            } = call(Method::Stats, 20)
+            else {
+                panic!("missing metrics snapshot");
+            };
+            stats
+        };
+        assert!(snapshot().asr.is_none());
         let status = |expected, active| {
             let Outcome::Ok {
                 result:
@@ -973,6 +983,16 @@ mod sessions {
                                 return Err("negotiation failed".into());
                             }
                             lifecycle.ready();
+                            let counters = lifecycle.capture_counters().unwrap();
+                            counters.publish(
+                                counters.snapshot(),
+                                crate::metrics::Capture {
+                                    chunks: 6,
+                                    speech_frames: 4,
+                                    segments: 1,
+                                    ..Default::default()
+                                },
+                            );
                             live.submit(done(attempts))?;
                             ready.send(()).unwrap();
                             until_pause(live, lifecycle)?;
@@ -1000,6 +1020,9 @@ mod sessions {
                 }
             ));
             status(State::Paused, false);
+            let paused = snapshot();
+            assert_eq!(paused.capture.chunks, 6);
+            assert_eq!(paused.asr.as_ref().unwrap().completed, 1);
             assert_eq!(call(Method::Pause, 5), ok(ResultValue::Paused));
             assert!(matches!(
                 call(Method::Resume, 6),
@@ -1019,6 +1042,14 @@ mod sessions {
             } = read_message(&mut subscriber).unwrap();
             assert!(session_id > initial);
             assert_eq!(sequence_id, 2);
+            let resumed = snapshot();
+            assert_eq!(resumed.capture.chunks, 12);
+            assert_eq!(resumed.capture.segments, 2);
+            assert!(resumed.ipc.requests > paused.ipc.requests);
+            let asr = resumed.asr.unwrap();
+            assert_eq!((asr.submitted, asr.completed), (2, 2));
+            assert_eq!(asr.queue_wait.unwrap().samples, 2);
+            assert_eq!(asr.inference.unwrap().total_us, 26_000);
             assert_eq!(call(Method::Resume, 8), ok(ResultValue::Running));
             status(State::Running, true);
             assert_eq!(call(Method::Pause, 9), ok(ResultValue::Paused));
@@ -1036,6 +1067,7 @@ mod sessions {
         let stop = Arc::new(AtomicBool::new(false));
         let (server, requests) = dir.controlled(stop.clone());
         let sleep = requests.sleep.clone();
+        let metrics = server.metrics.clone();
         let mut subscriber = dir.subscribe();
         let (entered, started) = sync_channel(1);
         let (release, wait) = sync_channel(1);
@@ -1105,6 +1137,10 @@ mod sessions {
         )
         .unwrap();
         assert_eq!(delays, [1, 2]);
+        assert_eq!(metrics.recovery_failures.load(Relaxed), 2);
+        assert_eq!(metrics.recoveries.load(Relaxed), 1);
+        let asr = metrics.asr.get().unwrap().snapshot();
+        assert_eq!((asr.submitted, asr.discarded, asr.completed), (3, 2, 1));
         let states: Vec<_> = events
             .try_iter()
             .filter(|s| s.starts_with("state="))

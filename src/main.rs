@@ -78,7 +78,9 @@ fn dispatch(output: Output, mut args: impl Iterator<Item = OsString>) -> Result<
     }
 
     #[cfg(target_os = "linux")]
-    if let Some(name @ ("subscribe" | "status" | "pause" | "resume" | "stop")) = option.to_str() {
+    if let Some(name @ ("subscribe" | "stats" | "status" | "pause" | "resume" | "stop")) =
+        option.to_str()
+    {
         if let Some(arg) = args.first() {
             return unexpected_argument(arg);
         }

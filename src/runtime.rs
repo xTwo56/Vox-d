@@ -124,6 +124,7 @@ pub struct Lifecycle<'a> {
     diagnostic: &'a Reporter<'a>,
     ipc_reports: Option<crate::ipc::diagnostics::Reports>,
     running_since: Option<Instant>,
+    metrics: Option<&'a crate::metrics::Metrics>,
 }
 
 const INITIAL: Duration = Duration::from_secs(1);
@@ -164,6 +165,10 @@ impl RecoveryReports {
 }
 
 impl Lifecycle<'_> {
+    pub fn capture_counters(&self) -> Option<Arc<crate::metrics::CaptureCounters>> {
+        self.metrics.map(|metrics| metrics.capture.clone())
+    }
+
     pub fn recovering(&self) -> bool {
         self.state == State::Recovering
     }
@@ -212,6 +217,9 @@ impl Lifecycle<'_> {
             && matches!(self.state, State::Starting | State::Recovering)
         {
             if self.recovering() {
+                if let Some(metrics) = self.metrics {
+                    metrics.recoveries.fetch_add(1, Ordering::Relaxed);
+                }
                 (self.diagnostic)(Diagnostic::Lifecycle, format_args!("Microphone recovered"));
             }
             self.running_since = Some(Instant::now());
@@ -341,6 +349,9 @@ impl Lifecycle<'_> {
                 Err(CaptureError::Unavailable(reason))
                     if self.resume.is_none() && self.pause.is_none() =>
                 {
+                    if let Some(metrics) = self.metrics {
+                        metrics.recovery_failures.fetch_add(1, Ordering::Relaxed);
+                    }
                     live.discard_pending();
                     live.finish_discard()?;
                     if self.stop_requested() {
@@ -507,6 +518,7 @@ pub fn run_reporting(
     diagnostic: impl Fn(Diagnostic, std::fmt::Arguments<'_>) + Sync,
 ) -> Result<(), String> {
     let started = Instant::now();
+    let metrics = transport.as_ref().map(|server| server.metrics.clone());
     let feed = transport.as_ref().map(|server| server.feed.clone());
     let published = transport.as_ref().map(|server| server.state.clone());
     let observe = |state| {
@@ -539,6 +551,7 @@ pub fn run_reporting(
         diagnostic: &diagnostic,
         ipc_reports: transport.as_ref().map(crate::ipc::Server::reports),
         running_since: None,
+        metrics: metrics.as_deref(),
     };
     observe(State::Starting);
     let result = (|| {
@@ -549,6 +562,9 @@ pub fn run_reporting(
             diagnostic(Diagnostic::Progress, format_args!("IPC ready (voxd.sock)"));
         }
         let worker = start()?;
+        if let Some(metrics) = &metrics {
+            let _ = metrics.asr.set(worker.progress.clone());
+        }
         if lifecycle.stop_requested() {
             return worker
                 .shutdown(drop)
